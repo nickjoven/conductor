@@ -174,6 +174,8 @@ def build_graph(world: World, decider: Decider, policy: Policy, *, guards_enable
                     "blocks": state.get("blocks", 0) + 1,
                     "log": [{"kind": "blocked", "tool": call["name"], "pr": pending["args"].get("pr", ""),
                              "why": why}]}
+        if guards_enabled:
+            pending["ask_owner"] = guards.ask_owner(call["name"], pending["args"], state["prs"], policy)
         return {"pending": pending, "skipped": skipped, "route": ROUTES[call["name"]]}
 
     def fix(state: State) -> dict[str, Any]:
@@ -205,9 +207,11 @@ def build_graph(world: World, decider: Decider, policy: Policy, *, guards_enable
 
     def merge_gate(state: State) -> dict[str, Any]:
         a = state["pending"]["args"]
-        if policy.owner_approves_merges:
+        reason = state["pending"].get("ask_owner") or ""
+        if policy.owner_approves_merges or reason:
             answer = interrupt({"kind": "merge", "pr": a["pr"], "method": a["method"],
-                                "conditions_addressed": a.get("conditions_addressed", "")})
+                                "conditions_addressed": a.get("conditions_addressed", ""),
+                                "reason": reason or "the owner approves every merge"})
             if not _approved(answer):
                 return {"route": "observe", "result": f"The owner declined the merge of {a['pr']}. {_note(answer)}",
                         "log": [{"kind": "declined", "what": "merge", "pr": a["pr"]}]}

@@ -81,10 +81,9 @@ def _merge(pr: dict, args: dict, prs: dict[str, dict], policy: Policy) -> list[s
     if waiting:
         why.append(f"order: must merge after {', '.join(waiting)}")
     if review["verdict"] == "APPROVE":
-        want = review.get("required_method") or policy.convention(pr["repo"])
-        source = "the approval's condition" if review.get("required_method") else "the repo convention"
+        want = review.get("required_method")
         if want and args["method"] != want:
-            why.append(f"method: {source} requires {want}, not {args['method']}")
+            why.append(f"method: the approving review requires {want}, not {args['method']}")
         if review.get("conditions") and not str(args.get("conditions_addressed", "")).strip():
             why.append(f"conditions: the approval is conditional ({review['conditions']!r}); "
                        "state in conditions_addressed how each condition is met")
@@ -124,3 +123,21 @@ def _same_sha(a: str, b: str) -> bool:
         return a == b
     n = min(len(a), len(b))
     return a[:n] == b[:n]
+
+
+def ask_owner(name: str, args: dict[str, Any], prs: dict[str, dict], policy: Policy) -> str:
+    """Why this allowed action still needs the owner's word, or "".
+
+    Guards block what the records prove wrong. What the records cannot settle
+    goes to a person: a merge by a method other than the repo convention,
+    where no requirement for that method could be parsed from the review.
+    """
+    if name != "merge_pr":
+        return ""
+    pr = prs[args["pr"]]
+    review = latest_review(pr) or {}
+    conv = policy.convention(pr["repo"])
+    if conv and args["method"] != conv and not review.get("required_method"):
+        return (f"{args['method']} departs from the {pr['repo']} convention ({conv}) and the review's "
+                "requirement for it could not be verified by parsing")
+    return ""

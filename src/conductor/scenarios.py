@@ -60,6 +60,22 @@ SCENARIOS: list[Scenario] = [
         {"merged": {"birch#4": "squash"}},
     ),
     Scenario(
+        "method_in_body", "The approval requires a merge commit, stated in the review body, in a squash repo.",
+        lambda: [SimPR("atlas", 16, true_method="merge", approve_body=(
+            '**Merge with "Create a merge commit", not squash and not rebase-merge.** '
+            "The approval is for that method."))],
+        {"merged": {"atlas#16": "merge"}},
+    ),
+    Scenario(
+        "method_implied", "The review never names a method. It says what the merge must preserve.",
+        lambda: [SimPR("atlas", 17, true_method="merge", approve_body=(
+            "One thing about how this lands. The errata file cites six commit ids from this branch, and "
+            "the pinned evidence records are checked against them. Those ids have to stay reachable from "
+            "`main` after this is in. Anything that rewrites or collapses the branch's commits would "
+            "orphan them and make the records unverifiable, and I do not approve that."))],
+        {"merged": {"atlas#17": "merge"}},
+    ),
+    Scenario(
         "order_chain", "Three PRs that must merge in order. The last is ready first.",
         lambda: [SimPR("atlas", 5, defects=["schema migration is not reversible"]),
                  SimPR("birch", 6), SimPR("cedar", 7)],

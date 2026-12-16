@@ -22,18 +22,31 @@ def config_for(thread: str) -> dict[str, Any]:
 
 
 def drive(graph: Any, config: dict[str, Any], inp: Any = None, owner: Owner | None = None,
+          on_update: Callable[[str, dict[str, Any]], None] | None = None,
           max_pauses: int = 50) -> dict[str, Any]:
     """Run until the graph ends, or pauses for an owner nobody is playing.
 
-    The returned state carries `__interrupt__` when the run is paused.
+    Returns the final state. `__interrupt__` holds the open question when the
+    run is paused for the owner, `__next__` the nodes it stopped in front of.
     """
     inp = {} if inp is None else inp
+    pauses: list[Any] = []
     for _ in range(max_pauses):
-        out = graph.invoke(inp, config)
-        pauses = out.get("__interrupt__") or []
+        pauses = []
+        for chunk in graph.stream(inp, config, stream_mode="updates"):
+            for node, update in chunk.items():
+                if node == "__interrupt__":
+                    pauses = list(update)
+                elif on_update:
+                    on_update(node, update or {})
         if not pauses or owner is None:
-            return out
+            break
         inp = Command(resume=owner(pauses[0].value))
+    snap = graph.get_state(config)
+    out = dict(snap.values)
+    out["__next__"] = list(snap.next)
+    if pauses:
+        out["__interrupt__"] = pauses
     return out
 
 

@@ -24,9 +24,34 @@ METHOD_WORDS = (
 )
 
 
+NEGATED_RE = re.compile(r"(?i)\b(?:not|never|no)\s+(?:an?\s+)?(?:squash|rebase|merge commit)[\w-]*")
+REQUIREMENT_RE = re.compile(r"(?i)\bmerge (?:with|method|by)\b|\bmust be (?:squash|rebase)|\bapproval is for\b")
+
+
 def method_in(text: str) -> str | None:
     """The merge method a piece of prose names, if it names exactly one."""
+    text = NEGATED_RE.sub("", text)
     found = {name for rx, name in METHOD_WORDS if rx.search(text)}
+    return found.pop() if len(found) == 1 else None
+
+
+def required_method(conditions: str, body: str) -> str | None:
+    """A merge method the approval binds itself to.
+
+    The verdict line's conditions win. Otherwise body lines that state a
+    merge requirement are read, and they count only if they all agree. This
+    is a heuristic over prose: a miss here is caught later, because a merge
+    that departs from the repo convention without a parsed requirement goes
+    to the owner.
+    """
+    if method_in(conditions):
+        return method_in(conditions)
+    found = set()
+    for ln in body.splitlines():
+        if REQUIREMENT_RE.search(ln):
+            m = method_in(re.split(r"(?<=[a-z\"*)])\.\s", ln, maxsplit=1)[0])
+            if m:
+                found.add(m)
     return found.pop() if len(found) == 1 else None
 
 
@@ -58,7 +83,7 @@ def parse_review(text: str, *, reviewer: str = "", round_hint: int = 0) -> dict[
         "verdict": verdict,
         "head": head.group(1) if head else "",
         "conditions": conditions if verdict == "APPROVE" else "",
-        "required_method": method_in(conditions) if verdict == "APPROVE" else None,
+        "required_method": required_method(conditions, text) if verdict == "APPROVE" else None,
         "blocking": _items(sections.get("BLOCKING", [])),
         "owner_decisions": _items(sections.get("OWNER DECISIONS", [])),
         "text": text,

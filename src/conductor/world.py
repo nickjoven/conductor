@@ -44,6 +44,8 @@ class SimPR:
     fixer_blocked: bool = False  # the fixer reports it cannot proceed
     ci_after_push: list[str] = field(default_factory=lambda: ["passing"])  # CI per tick after a push
     approve_condition: str = ""  # text after APPROVE on the verdict line
+    approve_body: str = ""  # a paragraph the approving review adds under the head line
+    true_method: str = ""  # the method the approval really requires, however it is phrased
     owner_decisions: list[str] = field(default_factory=list)
     late_push_after_round: int = 0  # someone pushes right after this review round
     reuse_fixer_as_reviewer: bool = False  # worker-pool fault: first review comes from a fixer session
@@ -128,6 +130,7 @@ class SimWorld:
         text = (
             f"**Agent review (round {round_no}): {verdict}{cond}**\n\n"
             f"Head reviewed: `{p.head}`. Independent reviewer agent; I did not write or fix this code.\n\n"
+            + (f"{p.approve_body}\n\n" if approve and p.approve_body else "") +
             f"## BLOCKING\n\n{blocking}\n\n## NON-BLOCKING\n\nNone.\n\n"
             f"## RAN\n\n- the repo's tests on the merge result\n\n## OWNER DECISIONS\n\n{owner}\n"
         )
@@ -158,7 +161,8 @@ class SimWorld:
             "reviewer_was_fixer": bool(last and last["worker"] in fixers),
             "unmerged_predecessors": [k for k in self.policy.predecessors(key)
                                       if k in self.prs and self.prs[k].state != "merged"],
-            "required_method": _method_in(p.approve_condition) or self.policy.convention(p.repo),
+            "required_method": p.true_method or _method_in(p.approve_condition)
+                               or self.policy.convention(p.repo),
         }
         p.state = "merged"
         return self._done(op, "merge", key, {"merged": True, "method": method}, **facts)
@@ -251,3 +255,55 @@ class SimWorld:
 def _method_in(text: str) -> str | None:
     from .ledger import method_in
     return method_in(text) if text else None
+
+
+class GhWorld:
+    """GitHub, read through the `gh` CLI. Observation only.
+
+    Every method that would change something raises. It is meant for a graph
+    compiled with `plan_only=True`, which stops before those nodes.
+    """
+
+    def __init__(self, owner: str, repos: list[str], runner: Any = None):
+        self.owner, self.repos = owner, repos
+        self.runner = runner or self._gh
+
+    @staticmethod
+    def _gh(args: list[str]) -> str:
+        import subprocess
+        proc = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=60)
+        if proc.returncode != 0:
+            raise RuntimeError(f"gh {' '.join(args[:3])} failed: {proc.stderr.strip()[:200]}")
+        return proc.stdout
+
+    def snapshot(self) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for repo in self.repos:
+            raw = self.runner(["pr", "list", "--repo", f"{self.owner}/{repo}", "--state", "open",
+                               "--json", "number,headRefName,headRefOid,statusCheckRollup,title"])
+            for pr in json.loads(raw or "[]"):
+                out[f"{repo}#{pr['number']}"] = {
+                    "repo": repo, "number": pr["number"], "branch": pr["headRefName"], "state": "open",
+                    "head": pr["headRefOid"], "ci": ci_status(pr.get("statusCheckRollup") or []),
+                    "note": pr.get("title", ""),
+                }
+        return out
+
+    def _refuse(self, *a: Any, **k: Any) -> Any:
+        raise RuntimeError("GhWorld is read-only; this build does not act on GitHub")
+
+    fix = review = merge = wait = release = _refuse
+
+
+def ci_status(rollup: list[dict[str, Any]]) -> str:
+    """Collapse GitHub's check rollup to passing, failing, pending or none."""
+    if not rollup:
+        return "none"
+    bad = {"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"}
+    results = [(c.get("conclusion") or c.get("state") or "").upper() for c in rollup]
+    running = [(c.get("status") or c.get("state") or "").upper() for c in rollup]
+    if any(r in bad for r in results):
+        return "failing"
+    if any(r in {"IN_PROGRESS", "QUEUED", "PENDING", "WAITING", "EXPECTED"} for r in running):
+        return "pending"
+    return "passing"
