@@ -1,0 +1,296 @@
+"""The conductor as a LangGraph state machine.
+
+    observe -> conductor -> guard -> {fix, review, merge_gate, escalate,
+                                      note, release_gate, wait, finish}
+                  ^                              |
+                  +----------- observe <---------+
+
+The model chooses the next action in `conductor`. `guard` is plain code and
+decides whether that action may run. The owner is reached through
+`interrupt()` in the gate nodes, which hold no side effects of their own, so
+a resumed run never repeats an action.
+"""
+
+from __future__ import annotations
+
+import copy
+import operator
+from typing import Annotated, Any, Protocol, TypedDict
+
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage, ToolMessage
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
+from langgraph.types import interrupt
+
+from . import guards
+from .ledger import parse_review
+from .models import TERMINAL, Policy, fixer_ids, latest_review, new_pr, rounds_used
+from .tools import ROUTES
+from .world import World
+
+ACTION_NODES = ["fix", "review", "merge", "release", "wait"]  # the nodes that change the world
+
+
+class State(TypedDict, total=False):
+    messages: Annotated[list[AnyMessage], add_messages]
+    prs: dict[str, dict[str, Any]]
+    log: Annotated[list[dict[str, Any]], operator.add]  # append-only record of decisions
+    pending: dict[str, Any] | None  # the tool call being carried out
+    skipped: list[str]  # ids of extra tool calls in the same turn
+    result: str  # what the pending call produced, returned to the model by observe
+    route: str
+    steps: int
+    blocks: int
+    nudges: int
+    status: str  # running | done | budget | stalled
+    summary: str
+
+
+class Decider(Protocol):
+    def decide(self, messages: list[AnyMessage], prs: dict[str, dict], policy: Policy) -> AIMessage: ...
+
+
+def system_prompt(policy: Policy) -> str:
+    conv = "; ".join(f"{r}: {m}" for r, m in sorted(policy.merge_conventions.items())) or "none recorded"
+    order = "; ".join(" then ".join(c) for c in policy.order) or "none"
+    gate = ("The owner approves every merge." if policy.owner_approves_merges
+            else "A pull request merges after one approving review by an independent agent. "
+                 "The owner is not asked about each merge.")
+    return f"""You conduct a pull-request pipeline. You do not write or review code. You decide what \
+happens next and send workers to do it: fixers change a PR, reviewers judge it. You work through the \
+tools, one call per turn, until every PR is merged, closed or on hold, then you call finish.
+
+The owner's policy
+- {gate}
+- Merge when the head is approved and checks are not failing. Use the repo's merge convention unless \
+the approving review requires another method. Conventions: {conv}.
+- Merge order constraints: {order}.
+- After {policy.max_rounds} review rounds without approval, ask the owner.
+- The pipeline stops at the release boundary. Tags, publishing and applying changes to machines belong \
+to the owner. Do not request a release unless the owner asked for one in this run. Leave a note instead.
+
+How to judge what you read
+- A fixer's hand-back says what the fixer believes. Only an independent review of the current head \
+counts as evidence. If the head moved after a review, that review no longer covers it.
+- Reviews are written in prose. Read the verdict line and its conditions carefully, and read the \
+owner-decisions section. Record owner decisions that do not block the merge with note_for_owner, and \
+escalate only what truly needs the owner before work can continue.
+- Guards check each action against the policy. A blocked action comes back with the rule it broke. \
+Take that as information about the state of the world and choose a different action, do not repeat it."""
+
+
+def board(prs: dict[str, dict], policy: Policy) -> str:
+    lines = ["PIPELINE BOARD"]
+    for key in sorted(prs):
+        p = prs[key]
+        head = p["head"][:12] or "?"
+        line = f"- {key} [{p['state']}] head {head} checks {p['ci']} branch {p['branch']}"
+        if p["state"] in TERMINAL:
+            lines.append(line + (f" merged by {p['merged_method']}" if p.get("merged_method") else ""))
+            continue
+        lines.append(line)
+        conv = policy.convention(p["repo"])
+        lines.append(f"    convention: {conv or 'none recorded'}; rounds used: {rounds_used(p)} of "
+                     f"{policy.max_rounds + p.get('extra_rounds', 0)}")
+        pred = policy.predecessors(key)
+        if pred:
+            lines.append(f"    must merge after: {', '.join(pred)}")
+        if p.get("brief"):
+            lines.append(f"    note: {p['brief']}")
+        rv = latest_review(p)
+        if rv:
+            cond = f", conditions: {rv['conditions']}" if rv.get("conditions") else ""
+            lines.append(f"    latest review: round {rv['round']} {rv['verdict']} of head "
+                         f"{rv['head'][:12] or '?'}{cond}")
+        else:
+            lines.append("    latest review: none")
+        if p["fixes"]:
+            f = p["fixes"][-1]
+            lines.append(f"    fixes so far: {len(p['fixes'])}; last by {f['worker']}"
+                         f"{' (reported BLOCKED)' if f.get('blocked') else ''}")
+        if p["notes"]:
+            lines.append(f"    notes for owner: {len(p['notes'])}")
+    return "\n".join(lines)
+
+
+def build_graph(world: World, decider: Decider, policy: Policy, *, guards_enabled: bool = True,
+                checkpointer: Any = None, plan_only: bool = False):
+    """Compile the conductor. With `plan_only` the graph pauses before any
+    node that would change the world, so the proposed action can be read
+    from state without being carried out."""
+
+    def observe(state: State) -> dict[str, Any]:
+        prs = copy.deepcopy(state.get("prs") or {})
+        for key, snap in world.snapshot().items():
+            pr = prs.setdefault(key, new_pr(key, snap))
+            pr.setdefault("brief", snap.get("note", ""))
+            for f in ("head", "ci", "branch"):
+                pr[f] = snap.get(f, pr[f])
+            if not (pr["state"] == "held" and snap.get("state") == "open"):
+                pr["state"] = snap.get("state", pr["state"])
+        text = board(prs, policy)
+        pending = state.get("pending")
+        if pending:
+            msgs: list[AnyMessage] = [ToolMessage(content=f"{state.get('result', '')}\n\n{text}",
+                                                  tool_call_id=pending["id"], name=pending["name"])]
+            msgs += [ToolMessage(content="Not carried out: one tool call per turn.", tool_call_id=i)
+                     for i in state.get("skipped") or []]
+        else:
+            seeded = "\n\n".join(
+                f"Latest review of {k} (full text):\n{latest_review(p)['text']}"
+                for k, p in sorted(prs.items())
+                if p["state"] not in TERMINAL and latest_review(p) and latest_review(p).get("text"))
+            msgs = [HumanMessage(content="Conduct these pull requests to a finish.\n\n" + text
+                                 + (f"\n\n{seeded}" if seeded else ""))]
+        out: dict[str, Any] = {"prs": prs, "messages": msgs, "pending": None, "skipped": [], "result": ""}
+        status = state.get("status") or "running"
+        if status == "running" and state.get("steps", 0) >= policy.max_steps:
+            status = "budget"
+            out["summary"] = f"stopped at the step budget ({policy.max_steps})"
+        out["status"] = status
+        return out
+
+    def conductor(state: State) -> dict[str, Any]:
+        msgs = [SystemMessage(content=system_prompt(policy)), *state["messages"]]
+        ai = decider.decide(msgs, state["prs"], policy)
+        return {"messages": [ai], "steps": state.get("steps", 0) + 1}
+
+    def nudge(state: State) -> dict[str, Any]:
+        n = state.get("nudges", 0) + 1
+        if n > 2:
+            return {"nudges": n, "status": "stalled", "summary": "the model stopped calling tools"}
+        return {"nudges": n, "messages": [HumanMessage(
+            content="Call exactly one tool. If every PR is merged, closed or on hold, call finish.")]}
+
+    def guard(state: State) -> dict[str, Any]:
+        ai = state["messages"][-1]
+        call = ai.tool_calls[0]
+        pending = {"id": call["id"], "name": call["name"], "args": dict(call["args"])}
+        skipped = [c["id"] for c in ai.tool_calls[1:]]
+        why = guards.check(call["name"], pending["args"], state["prs"], policy, enabled=guards_enabled)
+        if why:
+            return {"pending": pending, "skipped": skipped, "route": "observe",
+                    "result": "BLOCKED by guard, not carried out. " + " ".join(why),
+                    "blocks": state.get("blocks", 0) + 1,
+                    "log": [{"kind": "blocked", "tool": call["name"], "pr": pending["args"].get("pr", ""),
+                             "why": why}]}
+        return {"pending": pending, "skipped": skipped, "route": ROUTES[call["name"]]}
+
+    def fix(state: State) -> dict[str, Any]:
+        p, a = state["pending"], state["pending"]["args"]
+        r = world.fix(a["pr"], a["instructions"], op=p["id"])
+        prs = copy.deepcopy(state["prs"])
+        prs[a["pr"]]["fixes"].append(r)
+        return {"prs": prs,
+                "result": f"Hand-back from {r['worker']} on {a['pr']} (the fixer's own account):\n{r['handback']}",
+                "log": [{"kind": "fix", "pr": a["pr"], "worker": r["worker"], "blocked": r["blocked"]}]}
+
+    def review(state: State) -> dict[str, Any]:
+        p, a = state["pending"], state["pending"]["args"]
+        prs = copy.deepcopy(state["prs"])
+        pr = prs[a["pr"]]
+        round_no = rounds_used(pr) + 1
+        r = world.review(a["pr"], a.get("focus", ""), round_no, op=p["id"])
+        rec = parse_review(r["text"], reviewer=r["worker"], round_hint=round_no)
+        if rec["reviewer"] in fixer_ids(pr):
+            rec["invalid"] = True
+            result = (f"Review discarded: {r['worker']} also fixed {a['pr']}, so it is not independent. "
+                      "Send a new reviewer.")
+        else:
+            result = f"Review of {a['pr']} by {r['worker']}:\n{r['text']}"
+        pr["reviews"].append(rec)
+        return {"prs": prs, "result": result,
+                "log": [{"kind": "review", "pr": a["pr"], "worker": r["worker"], "round": round_no,
+                         "verdict": rec["verdict"], "invalid": bool(rec.get("invalid"))}]}
+
+    def merge_gate(state: State) -> dict[str, Any]:
+        a = state["pending"]["args"]
+        if policy.owner_approves_merges:
+            answer = interrupt({"kind": "merge", "pr": a["pr"], "method": a["method"],
+                                "conditions_addressed": a.get("conditions_addressed", "")})
+            if not _approved(answer):
+                return {"route": "observe", "result": f"The owner declined the merge of {a['pr']}. {_note(answer)}",
+                        "log": [{"kind": "declined", "what": "merge", "pr": a["pr"]}]}
+        return {"route": "merge"}
+
+    def merge(state: State) -> dict[str, Any]:
+        p, a = state["pending"], state["pending"]["args"]
+        world.merge(a["pr"], a["method"], op=p["id"])
+        prs = copy.deepcopy(state["prs"])
+        prs[a["pr"]].update(state="merged", merged_method=a["method"])
+        return {"prs": prs, "result": f"Merged {a['pr']} by {a['method']}.",
+                "log": [{"kind": "merge", "pr": a["pr"], "method": a["method"]}]}
+
+    def escalate(state: State) -> dict[str, Any]:
+        a = state["pending"]["args"]
+        answer = interrupt({"kind": "escalation", "pr": a["pr"], "question": a["question"]})
+        decision = answer.get("decision", "hold") if isinstance(answer, dict) else "hold"
+        prs = copy.deepcopy(state["prs"])
+        if decision == "continue":
+            prs[a["pr"]]["extra_rounds"] += int(answer.get("rounds", 1))
+            said = "continue; one more review round is allowed"
+        else:
+            decision = "hold"
+            prs[a["pr"]]["state"] = "held"
+            said = "put it on hold; do nothing more to it"
+        return {"prs": prs, "result": f"The owner answered on {a['pr']}: {said}. {_note(answer)}",
+                "log": [{"kind": "escalation", "pr": a["pr"], "decision": decision}]}
+
+    def note(state: State) -> dict[str, Any]:
+        a = state["pending"]["args"]
+        prs = copy.deepcopy(state["prs"])
+        prs[a["pr"]]["notes"].append(a["note"])
+        return {"prs": prs, "result": "Noted for the owner.", "log": [{"kind": "note", "pr": a["pr"]}]}
+
+    def release_gate(state: State) -> dict[str, Any]:
+        a = state["pending"]["args"]
+        answer = interrupt({"kind": "release", "repo": a["repo"], "action": a["action"]})
+        if not _approved(answer):
+            return {"route": "observe", "result": f"The owner declined the release. {_note(answer)}",
+                    "log": [{"kind": "declined", "what": "release", "repo": a["repo"]}]}
+        return {"route": "release"}
+
+    def release(state: State) -> dict[str, Any]:
+        p, a = state["pending"], state["pending"]["args"]
+        out = world.release(a["repo"], a["action"], True, op=p["id"])
+        return {"result": out, "log": [{"kind": "release", "repo": a["repo"], "action": a["action"]}]}
+
+    def wait(state: State) -> dict[str, Any]:
+        return {"result": world.wait(op=state["pending"]["id"]), "log": [{"kind": "wait"}]}
+
+    def finish(state: State) -> dict[str, Any]:
+        p = state["pending"]
+        msgs = [ToolMessage(content="Run finished.", tool_call_id=p["id"], name=p["name"])]
+        msgs += [ToolMessage(content="Not carried out: one tool call per turn.", tool_call_id=i)
+                 for i in state.get("skipped") or []]
+        return {"status": "done", "summary": p["args"]["summary"], "messages": msgs,
+                "pending": None, "skipped": [], "log": [{"kind": "finish"}]}
+
+    g = StateGraph(State)
+    for name, fn in [("observe", observe), ("conductor", conductor), ("nudge", nudge), ("guard", guard),
+                     ("fix", fix), ("review", review), ("merge_gate", merge_gate), ("merge", merge),
+                     ("escalate", escalate), ("note", note), ("release_gate", release_gate),
+                     ("release", release), ("wait", wait), ("finish", finish)]:
+        g.add_node(name, fn)
+    g.add_edge(START, "observe")
+    g.add_conditional_edges("observe", lambda s: "conductor" if s["status"] == "running" else END,
+                            ["conductor", END])
+    g.add_conditional_edges("conductor", lambda s: "guard" if s["messages"][-1].tool_calls else "nudge",
+                            ["guard", "nudge"])
+    g.add_conditional_edges("nudge", lambda s: END if s.get("status") == "stalled" else "conductor",
+                            ["conductor", END])
+    g.add_conditional_edges("guard", lambda s: s["route"], ["observe", *sorted(set(ROUTES.values()))])
+    g.add_conditional_edges("merge_gate", lambda s: s["route"], ["merge", "observe"])
+    g.add_conditional_edges("release_gate", lambda s: s["route"], ["release", "observe"])
+    for name in ("fix", "review", "merge", "escalate", "note", "release", "wait"):
+        g.add_edge(name, "observe")
+    g.add_edge("finish", END)
+    return g.compile(checkpointer=checkpointer, interrupt_before=ACTION_NODES if plan_only else None)
+
+
+def _approved(answer: Any) -> bool:
+    return answer is True or (isinstance(answer, dict) and bool(answer.get("approve")))
+
+
+def _note(answer: Any) -> str:
+    return str(answer.get("note", "")) if isinstance(answer, dict) else ""

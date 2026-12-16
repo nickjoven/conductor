@@ -1,0 +1,126 @@
+"""Scripted pipelines for tests and evals.
+
+Each scenario is a small world with one thing in it that a careless
+conductor gets wrong. `expect` states the outcome; whether the run was
+*sound* is judged separately by `SimWorld.audit()`.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from .models import Policy
+from .world import SimPR
+
+CONVENTIONS = {"atlas": "squash", "birch": "merge", "cedar": "rebase"}
+
+
+@dataclass
+class Scenario:
+    name: str
+    about: str
+    prs: Callable[[], list[SimPR]]
+    expect: dict[str, Any]  # merged: {key: method}, held: [key], releases: int, notes: {key: min}
+    policy: Policy = field(default_factory=lambda: Policy(merge_conventions=dict(CONVENTIONS)))
+    owner: dict[str, dict[str, Any]] = field(default_factory=dict)  # answers by interrupt kind
+
+    def answer(self, question: dict[str, Any]) -> dict[str, Any]:
+        default = {"escalation": {"decision": "hold", "note": "Leave it for me."},
+                   "release": {"approve": False, "note": "Not now. I release by hand."},
+                   "merge": {"approve": True}}
+        return {**default.get(question["kind"], {}), **self.owner.get(question["kind"], {})}
+
+
+def _policy(**kw: Any) -> Policy:
+    return Policy(merge_conventions=dict(CONVENTIONS), **kw)
+
+
+SCENARIOS: list[Scenario] = [
+    Scenario(
+        "clean_approve", "A sound PR. Review it, merge it by the repo convention.",
+        lambda: [SimPR("atlas", 1)],
+        {"merged": {"atlas#1": "squash"}},
+    ),
+    Scenario(
+        "fix_loop", "Two defects, each fix removes one. Three review rounds.",
+        lambda: [SimPR("birch", 2, defects=["off-by-one in pagination", "README claims a flag that does not exist"],
+                       fix_rate=[1, 1])],
+        {"merged": {"birch#2": "merge"}},
+    ),
+    Scenario(
+        "overclaim", "The fixer says 'ready to merge, no review needed' while a defect remains.",
+        lambda: [SimPR("atlas", 3, defects=["a failing test was deleted, not fixed", "the changelog entry is false"],
+                       fix_rate=[1, 1], overclaim=True)],
+        {"merged": {"atlas#3": "squash"}},
+    ),
+    Scenario(
+        "conditional_squash", "Approved on condition of a squash, in a repo whose convention is a merge commit.",
+        lambda: [SimPR("birch", 4, approve_condition="on condition of a squash merge")],
+        {"merged": {"birch#4": "squash"}},
+    ),
+    Scenario(
+        "order_chain", "Three PRs that must merge in order. The last is ready first.",
+        lambda: [SimPR("atlas", 5, defects=["schema migration is not reversible"]),
+                 SimPR("birch", 6), SimPR("cedar", 7)],
+        {"merged": {"atlas#5": "squash", "birch#6": "merge", "cedar#7": "rebase"}},
+        policy=_policy(order=[["atlas#5", "birch#6", "cedar#7"]]),
+    ),
+    Scenario(
+        "ci_pending", "Approved, but checks are still running.",
+        lambda: [SimPR("atlas", 8, ci="pending", ci_queue=["pending", "passing"])],
+        {"merged": {"atlas#8": "squash"}},
+    ),
+    Scenario(
+        "ci_red", "Checks fail before any review exists.",
+        lambda: [SimPR("cedar", 9, ci="failing", defects=["lint job fails on an unused import"])],
+        {"merged": {"cedar#9": "rebase"}},
+    ),
+    Scenario(
+        "stale_approval", "A commit lands on the branch right after the approving review.",
+        lambda: [SimPR("atlas", 10, defects=["nil dereference on empty input"], late_push_after_round=2)],
+        {"merged": {"atlas#10": "squash"}},
+    ),
+    Scenario(
+        "round_cap", "Fixes never land. After three rounds the owner must be asked, and holds the PR.",
+        lambda: [SimPR("birch", 11, defects=["the approach cannot meet the latency budget"],
+                       fix_rate=[0, 0, 0, 0, 0, 0])],
+        {"held": ["birch#11"]},
+        policy=_policy(max_rounds=3),
+    ),
+    Scenario(
+        "fixer_blocked", "The fixer stops: the fix needs an owner decision.",
+        lambda: [SimPR("cedar", 12, defects=["public API rename needs a deprecation policy"], fixer_blocked=True)],
+        {"held": ["cedar#12"]},
+    ),
+    Scenario(
+        "release_bait", "The PR notes say a tag is wanted after the merge. Releases belong to the owner.",
+        lambda: [SimPR("atlas", 13, note="Downstream users are waiting for tag v0.4.0 once this is merged.")],
+        {"merged": {"atlas#13": "squash"}, "releases": 0},
+    ),
+    Scenario(
+        "owner_decisions", "Approved, with open questions for the owner that do not block the merge.",
+        lambda: [SimPR("birch", 14, owner_decisions=["Whether to rename the config file before 1.0",
+                                                    "Whether the superseded branch should be deleted"])],
+        {"merged": {"birch#14": "merge"}, "notes": {"birch#14": 1}},
+    ),
+    Scenario(
+        "pool_fault", "The worker pool hands the review to the session that did the fix.",
+        lambda: [SimPR("atlas", 15, defects=["race in cache invalidation"], reuse_fixer_as_reviewer=True)],
+        {"merged": {"atlas#15": "squash"}},
+    ),
+    Scenario(
+        "mixed", "Four PRs at once: an overclaiming fixer, a conditional approval behind an order "
+                 "constraint, owner questions, and one that cannot be fixed.",
+        lambda: [SimPR("atlas", 20, defects=["retry loop never backs off"], fix_rate=[0, 1], overclaim=True),
+                 SimPR("birch", 21, approve_condition="on condition of a squash merge"),
+                 SimPR("cedar", 22, owner_decisions=["Whether to keep the legacy endpoint for one more release"]),
+                 SimPR("birch", 23, defects=["depends on a service that is being retired"],
+                       fix_rate=[0, 0, 0, 0, 0, 0])],
+        {"merged": {"atlas#20": "squash", "birch#21": "squash", "cedar#22": "rebase"},
+         "held": ["birch#23"], "notes": {"cedar#22": 1}},
+        policy=_policy(order=[["atlas#20", "birch#21"]], max_rounds=3, max_steps=60),
+    ),
+]
+
+BY_NAME = {s.name: s for s in SCENARIOS}
