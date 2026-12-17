@@ -277,9 +277,10 @@ not seen it, and each one asked for changes.
 Every reviewer input that broke an earlier version is a test. The fixes for
 the sixth review's findings have not been through a seventh, and given the
 record above the honest expectation is that a seventh would find something.
-What the reviews stopped finding is the important part: from the fourth on,
-no reviewer got a merge past the guards when the review and ledger carried
-well-formed structure that matched their prose.
+What changed across the rounds is where the holes were. The first three
+broke the core idea. The later ones held the core under fuzzing and needed
+an input at the edge of a parser: a zero-padded number, words in another
+script, a head line inside a table.
 
 ## How a run is judged
 
