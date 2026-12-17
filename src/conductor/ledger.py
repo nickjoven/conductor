@@ -19,10 +19,14 @@ line, and a machine-readable trailer the reviewer puts at the very end:
 - A trailer that is malformed, or that disagrees with the verdict on the
   first line or with the head line, makes the whole review unreadable.
   Nothing merges on it.
-- Words on the first line after the verdict are not interpreted. Set off by
-  punctuation or a word like `with` or `provided`, they are kept as a
-  condition, and a conditional approval always pauses for the owner. Run
-  straight on (`APPROVE NOT GIVEN`), they make the review unreadable.
+- The first line is a plain approval only when nothing follows the verdict
+  but closing punctuation (`. : !` or a check mark). Anything else is not
+  interpreted. Set off by punctuation or a word like `with` or `provided`,
+  it is kept as a condition, and a conditional approval always pauses for
+  the owner. Run straight on (`APPROVE NOT GIVEN`), it makes the review
+  unreadable.
+- A trailer names the head too. If no head line in the review confirms it,
+  the merge pauses for the owner.
 - An approval with no trailer at all (every review written before this
   contract) still counts as an approval of its head, but code cannot tell
   which merge method it requires or whether it is conditional, so the merge
@@ -36,6 +40,8 @@ The ledger. Code takes merge policy from one block:
     order: cedar#39 elm#2 atlas#1
     -->
 
+- Every repo an `order:` line names must have a `convention:` line or a row
+  in the state table, so a mistyped name is caught.
 - A ledger with no such block, or a malformed one, has policy code cannot
   vouch for, and every merge pauses for the owner. The two line forms older
   ledgers use (`Merge conventions: ...`, `Order constraint: ...`) are still
@@ -55,13 +61,16 @@ from typing import Any
 
 from .models import METHODS, Policy, pr_key, same_sha
 
-VERDICT_RE = re.compile(r"^[\s*#_]*Agent review \(round ([0-9]{1,3})\):\s*(APPROVE|REQUEST[_ ]CHANGES)\b")
+VERDICT_RE = re.compile(r"^[\s*#_\ufeff]*Agent review \(round ([0-9]{1,3})\):[\s*_`]*(APPROVE|REQUEST[_ ]CHANGES)\b")
 # Words that open a condition when they follow the verdict with no punctuation between.
 CONDITION_OPENER_RE = re.compile(r"(?i)^(?:on condition|conditional|provided|with|if|once|after|pending|subject to)\b")
-# "Head reviewed" or "Reviewed head" opening a line, whatever markup surrounds it, then the first commit id.
-HEAD_RE = re.compile(r"^[ \t>*_#`-]*(?:head(?:\s+sha)?\W{0,6}reviewed|reviewed\W{0,6}head)\b[^\n]{0,60}?"
+# "Head reviewed" or "Reviewed head" opening a line, after any markup, list number or table bar, then the
+# first commit id. Not in the middle of a sentence: "the previously reviewed head 1111111" is prose.
+HEAD_RE = re.compile(r"^[^A-Za-z\n]{0,12}(?:<(?:b|strong|code)>)?(?:head(?:\s+sha)?\W{0,6}reviewed|reviewed\W{0,6}head)\b"
+                     r"[^\n]{0,60}?"
                      r"(?<![0-9a-z])([0-9a-f]{7,40})(?![0-9a-z])", re.I | re.M)
-ITEM_RE = re.compile(r"^\s*(?:\d+[.)]|[-*+])\s+(.*\S)")
+ITEM_RE = re.compile(r"^ {0,3}(?:[0-9]{1,9}[.)]|[-*+])[ \t]+(\S.*)$")
+REPO = r"[A-Za-z][A-Za-z0-9_.-]{0,99}"  # ASCII only: a look-alike letter is not the same repo
 PR_REF_RE = re.compile(r"(?<![\w.-])([A-Za-z][\w.-]{0,99})\s*#([0-9]{1,7})(?![0-9])")
 MAX_LINE = 2000  # longer lines are cut before any pattern runs over them
 
@@ -93,7 +102,19 @@ def _open_block(lines: list[str]) -> bool:
         elif mark[0] == fence[0] and len(mark) >= len(fence) and ln.strip() == mark:
             fence = ""
     text = "\n".join(lines).lower()
-    return bool(fence) or text.count("<!--") > text.count("-->") or text.count("<pre") > text.count("</pre")
+    return bool(fence) or any(_unclosed(text, a, b) for a, b in (
+        ("<!--", "-->"), ("<pre", "</pre"), ("<code>\n", "</code"), ("<script", "</script"),
+        ("<textarea", "</textarea"), ("<xmp", "</xmp")))
+
+
+def _unclosed(text: str, opener: str, closer: str) -> bool:
+    """Read in order, so a stray closer earlier in the text does not cancel a later opener."""
+    at, inside = 0, False
+    while True:
+        nxt = text.find(closer if inside else opener, at)
+        if nxt < 0:
+            return inside
+        at, inside = nxt + 1, not inside
 
 
 def _block(lines: list[str], opener: str, last: bool) -> tuple[str, list[str]]:
@@ -165,13 +186,14 @@ def _one_head(found: list[str]) -> str | None:
 
 def _first_line(first: str, m: re.Match) -> tuple[bool, str]:
     """(is this an approval, the words after the verdict)."""
-    stated = re.sub(r"[*_`]", "", first[m.end():]).strip()
-    words = re.sub(r"^[^0-9A-Za-z]+|[^0-9A-Za-z]+$", "", stated)
-    if re.search(r"(?i)request[_ ]changes", first):
-        return False, ""  # "APPROVE / REQUEST_CHANGES": a template, not a verdict
-    if words and stated[0].isalnum() and not CONDITION_OPENER_RE.match(stated):
-        return False, ""  # "APPROVE NOT GIVEN"
-    return True, words
+    stated = re.sub(r"[*`]", "", first[m.end():]).strip()
+    if len(first) >= MAX_LINE or re.search(r"(?i)request[_ ]changes", first):
+        return False, ""  # cut short, or "APPROVE / REQUEST_CHANGES": a template, not a verdict
+    if not stated.strip(" \t.:!\u2705\u2714\ufe0f"):
+        return True, ""  # nothing but closing punctuation
+    if stated[0].isalnum() and not CONDITION_OPENER_RE.match(stated):
+        return False, ""  # "APPROVE NOT GIVEN", in any script
+    return True, stated.strip(" \t,.;:()") or stated  # "?", a cross, a dash: not empty, so it pauses
 
 
 def parse_review(text: str, *, reviewer: str = "", round_hint: int = 0) -> dict[str, Any]:
@@ -181,7 +203,7 @@ def parse_review(text: str, *, reviewer: str = "", round_hint: int = 0) -> dict[
     structured contradicts it. `trailer` says whether the merge method and
     conditions come from a trailer (True) or are simply unknown (False).
     `seen_head` is the head the document names, kept even when the verdict
-    cannot be read. `blocking` and `owner_decisions` are list items lifted
+    cannot be read, and `head_line` says whether a head line named it. `blocking` and `owner_decisions` are list items lifted
     from those sections for the conductor's convenience. Nothing is decided
     on them.
     """
@@ -189,10 +211,11 @@ def parse_review(text: str, *, reviewer: str = "", round_hint: int = 0) -> dict[
     first = lines[0]
     m = VERDICT_RE.search(first)
     head = _one_head(HEAD_RE.findall("\n".join(lines)))
+    head_line = bool(head)
     record: dict[str, Any] = {
         "round": round_hint, "reviewer": reviewer, "verdict": "UNPARSED", "head": "", "trailer": False,
         "conditions": "", "required_method": None, "blocking": [], "owner_decisions": [], "text": text,
-        "seen_head": head or "",
+        "seen_head": head or "", "head_line": head_line,
     }
     if not m or head is None:
         return record
@@ -243,8 +266,8 @@ def _sections(lines: list[str]) -> dict[str, list[str]]:
 def _items(lines: list[str]) -> list[str]:
     items = []
     for ln in lines:
-        m = ITEM_RE.match(ln)
-        if m and not ln.startswith("    "):
+        m = ITEM_RE.match(ln.rstrip())
+        if m:
             items.append(m.group(1).replace("**", "")[:200])
     return items
 
@@ -273,7 +296,7 @@ def read_policy_block(lines: list[str]) -> tuple[str, dict[str, str], list[list[
     Inside the block: `convention: <repo> <squash|merge|rebase>` and
     `order: <repo>#<n> <repo>#<n> ...`, one per line, nothing else. A repo
     given two methods, or a chain that names a pull request twice, makes the
-    block invalid.
+    block invalid. Keys are normalised, so `atlas#05` is `atlas#5`.
     """
     state, inner = _block(lines, POLICY_OPEN, last=False)
     if state != "ok":
@@ -281,9 +304,9 @@ def read_policy_block(lines: list[str]) -> tuple[str, dict[str, str], list[list[
     conventions: dict[str, str] = {}
     order: list[list[str]] = []
     for ln in inner:
-        conv = re.fullmatch(r"convention:[ \t]+([A-Za-z][\w.-]{0,99})[ \t]+(squash|merge|rebase)", ln)
-        chain = re.fullmatch(r"order:((?:[ \t]+[A-Za-z][\w.-]{0,99}#[0-9]{1,7}){2,})", ln)
-        keys = [k.lower() for k in chain.group(1).split()] if chain else []
+        conv = re.fullmatch(rf"convention:[ \t]+({REPO})[ \t]+(squash|merge|rebase)", ln)
+        chain = re.fullmatch(rf"order:((?:[ \t]+{REPO}#[0-9]{{1,7}}){{2,}})", ln)
+        keys = [pr_key(k.split("#")[0], int(k.split("#")[1])) for k in chain.group(1).split()] if chain else []
         if conv and conventions.get(conv.group(1).lower(), conv.group(2)) == conv.group(2):
             conventions[conv.group(1).lower()] = conv.group(2)
         elif chain and len(set(keys)) == len(keys):
@@ -376,6 +399,11 @@ def parse_ledger(text: str) -> tuple[Policy, list[dict[str, Any]]]:
         old.unread = [NO_BLOCK if state == "absent" else BAD_BLOCK, *unread]
         return old, rows
     policy = Policy(merge_conventions=conventions, order=order, unread=unread)
+    strangers = sorted({k.split("#")[0] for chain in order for k in chain}
+                       - set(conventions) - {r["repo"].lower() for r in rows})
+    if strangers:
+        policy.unread.append("the conductor-policy block orders a repo that has no convention line and no row in "
+                             "the state table: " + ", ".join(strangers))
     if not old.merge_conventions.items() <= conventions.items():
         policy.unread.append("a `Merge conventions:` line says something the conductor-policy block does not")
     if any(chain not in order for chain in old.order):

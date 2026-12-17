@@ -185,6 +185,8 @@ def ask_owner(name: str, args: dict[str, Any], prs: dict[str, dict], policy: Pol
                    "method it requires or whether it is conditional")
     elif review.get("conditions"):
         why.append(f"the approval is conditional, and code cannot check the condition: {review['conditions']!r}")
+    if review.get("trailer") and not review.get("head_line", True):
+        why.append("only the review's trailer names the head it judged, and no head line in the review confirms it")
     if review.get("required_method") != method:
         if not conv:
             why.append(f"no merge convention is recorded for {pr['repo']} and the review's trailer requires no method")

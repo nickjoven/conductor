@@ -216,20 +216,27 @@ def test_only_newlines_end_the_first_line():
     assert parse_review(crlf)["trailer"] is True
 
 
-@pytest.mark.parametrize("tail", [".", ":", " \u2705", "!", "**.", " \u2014"])
+@pytest.mark.parametrize("tail", [".", ":", " \u2705", "!", "**."])
 def test_punctuation_after_the_verdict_is_still_a_plain_approval(tail):
     r = approve(tail)
     assert r["verdict"] == "APPROVE" and r["conditions"] == "" and pause(r, "squash") == ""
 
 
 @pytest.mark.parametrize("tail", [" - all blockers resolved", " \u2014 clean", ": see notes", " (NOT GIVEN)",
-                                  " with one caveat", " pending legal", " if CI stays green"])
+                                  " with one caveat", " pending legal", " if CI stays green",
+                                  # round six: nothing a person could read as doubt is a plain approval
+                                  " \u2014", "?", " ???", " (?)", " \u274c", " \U0001f6ab", " \u2260", " [ ]", ": ___",
+                                  " / ...", " |", "~~", ", \u043e\u0442\u043e\u0437\u0432\u0430\u043d\u043e",
+                                  ", \u4e0d\u6279\u51c6", " \u2014 \u043e\u0442\u043a\u043b\u043e\u043d\u0435\u043d\u043e",
+                                  " (\u64a4\u56de)"])
 def test_words_set_off_from_the_verdict_are_a_condition(tail):
     r = approve(tail)
     assert r["verdict"] == "APPROVE" and r["conditions"] and "code cannot check the condition" in pause(r, "squash")
 
 
-@pytest.mark.parametrize("tail", [" NOT GIVEN", " denied", " / REQUEST_CHANGES", "... no: request changes", " 2"])
+@pytest.mark.parametrize("tail", [" NOT GIVEN", " denied", " / REQUEST_CHANGES", "... no: request changes", " 2",
+                                  " \u043e\u0442\u043e\u0437\u0432\u0430\u043d\u043e", " \u4e0d\u6279\u51c6",
+                                  " " * 2000 + "NOT GIVEN", "." * 2000 + " withdrawn"])
 def test_words_run_on_from_the_verdict_make_it_unreadable(tail):
     assert approve(tail)["verdict"] == "UNPARSED"
 
@@ -310,8 +317,9 @@ def block(*inner):
 
 
 def test_policy_comes_from_the_policy_block():
+    table = "| cedar #39 | a | open |\n| elm #2 | b | open |\n"
     policy, _ = parse_ledger("# Ledger\n\n" + block("convention: Atlas squash", "convention: birch merge",
-                                                    "order: cedar#39 Elm#2 atlas#1", "order: birch#4 birch#5"))
+                                                    "order: cedar#39 Elm#2 atlas#1", "order: birch#04 birch#5") + table)
     assert policy.merge_conventions == {"atlas": "squash", "birch": "merge"}
     assert policy.order == [["cedar#39", "elm#2", "atlas#1"], ["birch#4", "birch#5"]]
     assert policy.unread == [] and policy.convention("Atlas") == "squash"
@@ -336,6 +344,8 @@ def test_a_ledger_without_a_policy_block_is_read_and_not_vouched_for():
     ["convention: atlas squash", "convention: atlas rebase"],
     ["order: atlas#1"],                                   # a chain needs two
     ["order: atlas#1 birch#2 atlas#1"],                   # a pull request twice
+    ["order: atlas#5 birch#6 atlas#05"],                  # ... however the number is written
+    ["convention: atl\u0430s squash"],                    # a Cyrillic letter: not the same repo
     ["order: atlas #1 birch #2"],                         # the key is repo#n
     ["order: atlas#1, then birch#2"],
     ["note: squash everything"],                          # an unknown key
@@ -397,7 +407,7 @@ def test_an_older_line_that_cannot_be_read_is_named_with_or_without_a_block(line
 
 
 def test_an_older_line_must_agree_with_the_block():
-    same = block("convention: atlas squash", "order: cedar#39 elm#2")
+    same = "| cedar #39 | a | open |\n| elm #2 | b | open |\n" + block("convention: atlas squash", "order: cedar#39 elm#2")
     agree, _ = parse_ledger(same + "Merge conventions: atlas squash.\nOrder constraint: cedar #39, then elm #2.\n")
     assert agree.unread == []
     for line in ("Merge conventions: atlas rebase.", "Merge conventions: birch squash.",
@@ -465,3 +475,51 @@ def test_load_reviews(tmp_path):
     assert [(r["key"], r["round"], r["verdict"]) for r in got] == [("birch#7", 1, "UNPARSED")]
     (tmp_path / "birch-7-r3.md").write_text(REVIEW)
     assert [(r["round"], r["verdict"]) for r in load_reviews(tmp_path)] == [(1, "UNPARSED"), (3, "REQUEST_CHANGES")]
+
+
+def test_zero_padded_numbers_in_an_order_line_still_bind():
+    policy, _ = parse_ledger(block("convention: atlas squash", "convention: birch merge", "order: birch#06 atlas#005"))
+    assert policy.order == [["birch#6", "atlas#5"]] and policy.predecessors("atlas#5") == ["birch#6"]
+    assert policy.unread == []
+
+
+def test_an_order_line_naming_a_repo_the_ledger_does_not_know_is_not_trusted():
+    policy, _ = parse_ledger(block("convention: atlas squash", "convention: birch merge", "order: birch#6 atlsa#5"))
+    assert len(policy.unread) == 1 and "atlsa" in policy.unread[0]
+
+
+@pytest.mark.parametrize("wrap", [
+    lambda b: "The flow is fix --> review.\n<!-- draft, not in force yet:\n" + b,
+    lambda b: "Close it with </pre> when done.\n<pre>\n" + b + "</pre>\n",
+    lambda b: "<script>\n" + b + "</script>\n",
+    lambda b: "<textarea>\n" + b + "</textarea>\n",
+])
+def test_a_block_inside_markup_that_hides_it_is_not_trusted_whatever_came_before(wrap):
+    policy, _ = parse_ledger(wrap(block("convention: atlas squash")))
+    assert policy.unread == [BAD_BLOCK]
+
+
+@pytest.mark.parametrize("line", [
+    "| Head reviewed | 1111111 |", "1. Head reviewed: 1111111", "+ Head reviewed: 1111111", "\u2022 Head reviewed: 1111111",
+    "(Head reviewed: 1111111)", "[Head reviewed]: 1111111", "~~Head reviewed: 1111111~~", "<b>Head reviewed</b>: 1111111",
+])
+def test_a_head_line_inside_a_table_or_list_is_read_and_must_agree_with_the_trailer(line):
+    text = f"**Agent review (round 1): APPROVE**\n\n{line}\n\n{BODY}\n"
+    assert parse_review(text + trailer(head="e507c7f"))["verdict"] == "UNPARSED"
+    assert parse_review(text + trailer(head="1111111"))["head_line"] is True
+
+
+@pytest.mark.parametrize("line", ["Head: 1111111", "Head SHA: 1111111", "Head commit reviewed: 1111111",
+                                  "- [x] Head reviewed: 1111111", "Head reviewed:\n1111111", "Looks right."])
+def test_a_trailer_head_that_no_head_line_confirms_goes_to_the_owner(line):
+    r = parse_review(f"**Agent review (round 1): APPROVE**\n\n{line}\n\n{BODY}\n" + trailer())
+    assert r["verdict"] == "APPROVE" and r["head"] == "e507c7f" and r["head_line"] is False
+    for method in ("squash", "merge", "rebase"):
+        assert "no head line in the review confirms it" in pause(r, method)
+
+
+def test_markup_around_the_verdict_word_and_a_byte_order_mark_are_tolerated():
+    for first in ("Agent review (round 2): **APPROVE**", "**Agent review (round 2):** APPROVE",
+                  "Agent review (round 2): `APPROVE`", "\ufeff**Agent review (round 2): APPROVE**"):
+        r = parse_review(f"{first}\n\nHead reviewed: `e507c7f`\n\n{BODY}\n" + trailer())
+        assert r["verdict"] == "APPROVE" and pause(r, "squash") == "", first

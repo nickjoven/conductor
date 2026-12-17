@@ -87,6 +87,8 @@ def seed_from_reviews(snap: dict[str, Any], reviews: list[dict[str, Any]]) -> di
     key = pr_key(snap["repo"], snap["number"])
     recs = [{k: v for k, v in r.items() if k not in ("path", "key", "repo", "number")}
             for r in sorted(reviews, key=lambda r: r["round"])]
+    if recs and recs[-1]["verdict"] == "UNPARSED" and not recs[-1].get("seen_head"):
+        recs[-1]["seen_head"] = snap.get("head", "")  # unreadable and about no known head: assume this one
     return {key: {**new_pr(key, snap), "reviews": recs}}
 
 

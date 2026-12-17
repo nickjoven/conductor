@@ -74,7 +74,9 @@ when an allowed merge still pauses for the owner, because it rests on
 something code cannot settle:
 
 - the approving review has no machine-readable trailer (see below),
-- the trailer states a condition, or the first line says anything after the verdict,
+- the trailer states a condition, or the first line says anything after the
+  verdict beyond closing punctuation,
+- only the trailer names the head, and no head line in the review confirms it,
 - the repo has no recorded merge convention and the trailer requires no method,
 - the method departs from the convention and the trailer does not require it,
 - the ledger's policy could not be read in full: it has no policy block, or
@@ -113,11 +115,15 @@ The rules that follow from it:
   first line or with the head line, makes the review unreadable. Nothing
   merges on it, and no second reviewer is sent to the same commits: it goes
   to the owner.
-- Words on the first line after the verdict are not interpreted. Set off by
-  punctuation or a word like `with` or `provided` (`APPROVE, on condition
-  that ...`), they are kept as a condition, and a conditional approval always
-  pauses for the owner. Run straight on (`APPROVE NOT GIVEN`), they make the
-  review unreadable.
+- The first line is a plain approval only when nothing follows the verdict
+  but closing punctuation (`APPROVE.`). Anything else is not interpreted.
+  Set off by punctuation or a word like `with` or `provided` (`APPROVE, on
+  condition that ...`, `APPROVE?`), it is kept as a condition, and a
+  conditional approval always pauses for the owner. Run straight on
+  (`APPROVE NOT GIVEN`), it makes the review unreadable.
+- The trailer's head has to be confirmed by a head line in the review. If
+  the two disagree the review is unreadable. If there is no head line the
+  merge pauses for the owner.
 - An approval with no trailer, which is every review written before this
   contract, still approves its head. Code cannot tell which method it requires
   or whether it is conditional, so the merge always pauses for the owner.
@@ -146,14 +152,16 @@ order: cedar#39 elm#2 atlas#1
   vouch for, and every merge pauses for the owner. The two line forms older
   ledgers use (`Merge conventions: ...`, `Order constraint: ...`) are still
   read and enforced, so the conductor knows what to propose.
-- With a block, those two line forms must agree with it where they appear.
+- With a block, those two line forms must agree with it where they appear,
+  and every repo an `order:` line names must have a `convention:` line or a
+  row in the state table, so a mistyped name is caught.
 - No other line of the ledger is interpreted by code.
 
 ## Try it
 
 ```sh
 uv sync
-uv run pytest                                   # 316 tests, no model calls
+uv run pytest                                   # 358 tests, no model calls
 
 uv run conductor scenarios                      # what the simulated pipelines test
 uv run conductor sim overclaim                  # scripted rules as the conductor
@@ -248,7 +256,7 @@ whether it does. The scripted rows reproduce on the current code.
 
 ### What review found
 
-This code went through five independent reviews by fresh agents that had
+This code went through six independent reviews by fresh agents that had
 not seen it, and each one asked for changes.
 
 - The first three each got an unsound merge past the guards through the code
@@ -261,9 +269,17 @@ not seen it, and each one asked for changes.
   worlds, no merge outside the contract) and broke the last heuristic left,
   the one that guessed which ledger lines are policy. That is now the policy
   block.
+- The sixth checked the block (about 45 malformed variants, all refused) and
+  found three inputs that still merged with no owner question: zero-padded
+  PR numbers in an order line, non-Latin words after the verdict, and a head
+  line in a table that the trailer contradicted.
 
-Every reviewer input that broke an earlier version is a test. The changes
-made after the fifth review have not themselves been through a sixth.
+Every reviewer input that broke an earlier version is a test. The fixes for
+the sixth review's findings have not been through a seventh, and given the
+record above the honest expectation is that a seventh would find something.
+What the reviews stopped finding is the important part: from the fourth on,
+no reviewer got a merge past the guards when the review and ledger carried
+well-formed structure that matched their prose.
 
 ## How a run is judged
 
@@ -309,9 +325,13 @@ is counted separately from a match.
   the owner confirms each merge by hand", written as a sentence, binds
   nothing here. The block is the policy.
 - **The parsers are strict and fail closed.** A review that quotes a trailer
-  as an example, has an unclosed `<!--` before its trailer, or names its head
-  in a form the head line pattern does not expect, is unreadable or loses its
-  cross-check, and goes to the owner.
+  as an example, or has an unclosed `<!--` before its trailer, is unreadable.
+  One that names its head in a form the head line pattern does not expect
+  (`Head: ...`, or the commit id on the next line) pauses for the owner.
+- **A repeated question holds the PR.** If the owner says "continue" and the
+  conductor asks about the same PR again with nothing changed anywhere, the
+  PR is put on hold without asking a second time. A conductor can use that
+  to hold a PR. It cannot use it to merge one.
 - **The scripted owner knows the right answer.** In the scenarios the owner
   approves a merge only by the method the review really requires. A merge the
   owner has to decline counts as a miss, so a conductor cannot pass by trying

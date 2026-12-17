@@ -32,7 +32,7 @@ class Policy:
         for chain in self.order:
             names = [k.lower() for k in chain]  # repo names do not differ by case
             if key.lower() in names:
-                out.extend(chain[: names.index(key.lower())])
+                out.extend(names[: names.index(key.lower())])
         return out
 
     def convention(self, repo: str) -> str | None:

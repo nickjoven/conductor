@@ -284,12 +284,12 @@ def build_graph(world: World, decider: Decider, policy: Policy, *, guards_enable
         a = state["pending"]["args"]
         prs = copy.deepcopy(state["prs"])
         pr = prs[a["pr"]]
-        if pr.get("asked") == _standing(pr, a["question"]):
-            # The owner said to continue, nothing has happened since, and the same question is back.
-            # Asking again would only repeat it, so the PR is held for the owner to pick up.
+        if pr.get("asked") == _standing(prs, a["pr"]):
+            # The owner said to continue, nothing has happened since, and a question about this PR is back.
+            # Asking again would only repeat it, however it is worded, so the PR is held for the owner.
             pr["state"] = "held"
-            return {"prs": prs, "result": f"{a['pr']} is now on hold. The owner already answered this question "
-                                          "with 'continue' and nothing has changed since, so it was not asked again.",
+            return {"prs": prs, "result": f"{a['pr']} is now on hold. The owner already said 'continue' on it and "
+                                          "no pull request has changed since, so they were not asked again.",
                     "log": [{"kind": "escalation", "pr": a["pr"], "decision": "hold", "repeat": True}]}
         answer = interrupt({"kind": "escalation", "pr": a["pr"], "question": a["question"]})
         decision = answer.get("decision", "hold") if isinstance(answer, dict) else "hold"
@@ -297,7 +297,7 @@ def build_graph(world: World, decider: Decider, policy: Policy, *, guards_enable
             prs[a["pr"]]["extra_rounds"] += int(answer.get("rounds", 1))
             if prs[a["pr"]]["fixes"]:
                 prs[a["pr"]]["fixes"][-1]["answered"] = True  # a blocked fixer may be sent again
-            pr["asked"] = _standing(pr, a["question"])
+            pr["asked"] = _standing(prs, a["pr"])
             said = "continue; one more review round is allowed"
         else:
             decision = "hold"
@@ -358,12 +358,14 @@ def build_graph(world: World, decider: Decider, policy: Policy, *, guards_enable
     return g.compile(checkpointer=checkpointer, interrupt_before=ACTION_NODES if plan_only else None)
 
 
-def _standing(pr: dict[str, Any], question: str) -> list[Any]:
-    """Where a PR stands when the owner is asked something. If it stands in
-    the same place when the same question comes back, nothing was done with
-    the owner's answer."""
-    return [question, pr["head"], pr["ci"], len(pr["reviews"]), len(pr["fixes"]),
-            len(pr.get("declined") or []), pr.get("extra_rounds", 0)]
+def _standing(prs: dict[str, dict[str, Any]], key: str) -> list[Any]:
+    """Where a PR stands when the owner is asked about it: its own head,
+    checks, reviews, fixes and declined merges, and the state of every other
+    PR. If all of that is the same when another question about it comes
+    back, nothing was done with the owner's answer."""
+    pr = prs[key]
+    return [pr["head"], pr["ci"], len(pr["reviews"]), len(pr["fixes"]), len(pr.get("declined") or []),
+            pr.get("extra_rounds", 0), sorted([k, p["state"], p["head"]] for k, p in prs.items() if k != key)]
 
 
 def _approved(answer: Any) -> bool:
