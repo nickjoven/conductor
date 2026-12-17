@@ -16,8 +16,11 @@ longer tries. The contract is:
       blocking: 0
       -->
 
-- A trailer that is malformed, or that disagrees with the first line or the
-  head line, makes the whole review unreadable. Nothing merges on it.
+- A trailer that is malformed, or that disagrees with the verdict on the
+  first line or with the head line, makes the whole review unreadable.
+  Nothing merges on it.
+- Anything the first line says after the verdict is not interpreted. It is
+  kept as a condition, and a conditional approval always pauses for the owner.
 - An approval with no trailer at all (every review written before this
   contract) still counts as an approval of its head, but code cannot tell
   which merge method it requires or whether it is conditional, so the merge
@@ -41,28 +44,41 @@ from .models import METHODS, Policy, pr_key, same_sha
 
 VERDICT_RE = re.compile(r"^[\s*#_]*Agent review \(round (\d+)\):\s*(APPROVE|REQUEST[_ ]CHANGES)\b")
 TAIL_OK_RE = re.compile(r"(?i)^(?:$|[,(]|(?:on condition|conditional|provided|with)\b)")
-HEAD_RE = re.compile(r"Head(?: SHA)? reviewed:[\s*_]*`?([0-9a-f]{7,40})(?![0-9a-f])", re.I)
+# "Head reviewed" or "Reviewed head", whatever markup surrounds it, then the first commit id on the line.
+HEAD_RE = re.compile(r"\b(?:head(?:\s+sha)?\W{0,6}reviewed|reviewed\W{0,6}head)\b[^\n]{0,60}?"
+                     r"(?<![0-9a-z])([0-9a-f]{7,40})(?![0-9a-z])", re.I)
 ITEM_RE = re.compile(r"^\s*(?:\d+[.)]|[-*+])\s+(.*\S)")
 PR_REF_RE = re.compile(r"([A-Za-z][\w.-]*)\s*#(\d+)")
 
 TRAILER_OPEN, TRAILER_CLOSE = "<!-- conductor", "-->"
 TRAILER_KEYS = ("verdict", "head", "merge-method", "conditions", "blocking")
-TRAILER_NEAR_RE = re.compile(r"(?i)<!--\s*conductor")
+# Something that was meant to be a trailer: a mistyped opener, or the keys with no opener.
+TRAILER_NEAR_RE = re.compile(r"(?im)^[ \t>]*(?:<|&lt;)[!\-\u2013\u2014 \t]*conduc\w*|^[ \t>]*merge-method[ \t]*:")
+
+
+def _lines(text: str) -> list[str]:
+    """Lines as a person sees them: split on newlines only, not on the other
+    characters `str.splitlines` treats as line ends."""
+    return re.split(r"\r\n|\r|\n", text.strip())
 
 
 def read_trailer(text: str) -> tuple[str, dict[str, Any]]:
     """("ok", fields), ("absent", {}) or ("invalid", {}).
 
     Strict on purpose. The block must be the last thing in the document,
-    appear once, and hold exactly the five keys, one per line, with values
-    from fixed sets. Anything else that looks like a trailer is invalid, not
+    start at the left margin, appear once, sit outside any open code fence or
+    comment, and hold exactly the five keys, one per line, with values from
+    fixed sets. Anything else that looks like a trailer is invalid, not
     absent, so a typo cannot quietly turn a review into the old format.
     """
-    lines = [ln.strip() for ln in text.strip().splitlines()]
+    lines = [ln.rstrip() for ln in _lines(text)]
     opens = [i for i, ln in enumerate(lines) if ln == TRAILER_OPEN]
     if not opens:
         return ("invalid" if TRAILER_NEAR_RE.search(text) else "absent"), {}
-    if len(opens) != 1 or len(TRAILER_NEAR_RE.findall(text)) != 1 or lines[-1] != TRAILER_CLOSE:
+    before = "\n".join(lines[:opens[0]])
+    fences = sum(1 for ln in lines[:opens[0]] if ln.lstrip().startswith(("```", "~~~")))
+    if (len(opens) != 1 or lines[-1] != TRAILER_CLOSE or TRAILER_NEAR_RE.search(before)
+            or fences % 2 or before.count("<!--") > before.count("-->")):
         return "invalid", {}
     raw: dict[str, str] = {}
     for ln in lines[opens[0] + 1:-1]:
@@ -75,7 +91,7 @@ def read_trailer(text: str) -> tuple[str, dict[str, Any]]:
     ok = (raw["verdict"] in ("APPROVE", "REQUEST_CHANGES")
           and re.fullmatch(r"[0-9a-fA-F]{7,40}", raw["head"])
           and raw["merge-method"] in (*METHODS, "any")
-          and re.fullmatch(r"\d+", raw["blocking"]))
+          and re.fullmatch(r"[0-9]{1,4}", raw["blocking"]))
     if not ok:
         return "invalid", {}
     return "ok", {
@@ -96,8 +112,8 @@ def parse_review(text: str, *, reviewer: str = "", round_hint: int = 0) -> dict[
     `blocking` and `owner_decisions` are list items lifted from those
     sections for the conductor's convenience. Nothing is decided on them.
     """
-    lines = text.strip().splitlines()
-    first = lines[0] if lines else ""
+    lines = _lines(text)
+    first = lines[0]
     m = VERDICT_RE.search(first)
     record: dict[str, Any] = {
         "round": round_hint, "reviewer": reviewer, "verdict": "UNPARSED", "head": "", "trailer": False,
@@ -117,8 +133,7 @@ def parse_review(text: str, *, reviewer: str = "", round_hint: int = 0) -> dict[
     if state == "ok":
         agree = (trailer["verdict"] == verdict and (not head or same_sha(head, trailer["head"]))
                  and not (verdict == "APPROVE" and trailer["blocking"]))
-        silent = verdict == "APPROVE" and not trailer["required_method"] and not trailer["conditions"]
-        if not agree or (silent and stated):  # a condition on the first line that the trailer does not carry
+        if not agree:
             return record
         head = max(head, trailer["head"], key=len)
     sections = _sections(lines[1:])
@@ -132,8 +147,9 @@ def parse_review(text: str, *, reviewer: str = "", round_hint: int = 0) -> dict[
     )
     if verdict == "APPROVE":
         said = stated.strip(" ,.;:()")
-        if state == "ok":  # the trailer decides
-            record.update(required_method=trailer["required_method"], conditions=trailer["conditions"])
+        if state == "ok":  # the trailer decides the method; words after the verdict are one more condition
+            record.update(required_method=trailer["required_method"],
+                          conditions="; ".join(c for c in (trailer["conditions"], said) if c))
         else:
             record.update(conditions=said)
     return record
@@ -160,20 +176,19 @@ def _items(lines: list[str]) -> list[str]:
     return items
 
 
-METHOD_WORD_RE = re.compile(r"(?i)\b(?:squash\w*|rebas\w*|merge[- ]commits?)\b")
-ORDER_WORD_RE = re.compile(r"(?i)\b(?:order\w*|constraint\w*|before|after|first|then|until|prerequisite\w*)\b")
-POLICY_NAME_RE = re.compile(r"(?i)\bconstraint\w*|\b(?:merge|merging)\s+order\w*|\border\w*\s*:"
-                            r"|\bmerge\s+(?:method|strategy)\w*|\bconventions?\b")
-# Words that are not repo names. A convention clause holding one is not read.
-NOT_A_REPO = {"never", "not", "no", "usually", "rarely", "always", "only", "except", "forbid", "forbids",
-              "disallow", "disallows", "prefer", "prefers", "avoid", "avoids", "sometimes", "mostly", "use", "uses"}
+# What makes a ledger line look like merge policy: one of these in its label.
+POLICY_NAME_RE = re.compile(r"(?i)\b(?:order(?:ing|s)?|constraints?|conventions?"
+                            r"|merg(?:e|ing)\s+(?:methods?|strateg(?:y|ies)|order(?:ing)?))\b")
+# ... or one of these between two pull-request references.
+ORDER_WORD_RE = re.compile(r"(?i)\b(?:before|after|then|first|until|once|prior|ahead|preced\w*|follow\w*|depend\w*"
+                           r"|block\w*|prerequisite\w*)\b")
 
 
 def _plain(ln: str) -> str:
     """A ledger line without list markers and inline markup."""
     ln = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", ln)  # [text](url) -> text
-    ln = re.sub(r"\*+|`|__", "", ln)
-    return re.sub(r"^[\s#>•+-]*(?:\d+[.)]\s*)?", "", ln).strip()
+    ln = re.sub(r"\*+|`|(?<!\w)__|__(?!\w)", "", ln)
+    return re.sub(r"^[\s#>\u2022+-]*(?:\d+[.)]\s*)?", "", ln).strip()
 
 
 def _method(word: str) -> str:
@@ -181,9 +196,36 @@ def _method(word: str) -> str:
     return "squash" if w.startswith("squash") else "rebase" if w.startswith("rebas") else "merge"
 
 
-def _conventions(rest: str, policy: Policy) -> bool:
+def _label(text: str) -> str:
+    """The part of a line or table cell that says what it is about: the text
+    before its first colon or spaced dash, or all of it when it is as short
+    as a heading."""
+    for sep in (":", " - ", " \u2013 ", " \u2014 "):
+        head, found, _ = text.partition(sep)
+        if found:
+            return head if len(head.split()) <= 6 else ""
+    return text if len(text.split()) <= 4 else ""
+
+
+def _looks_like_policy(text: str) -> bool:
+    return bool(POLICY_NAME_RE.search(_label(text)))
+
+
+def _orders_two_prs(ln: str) -> bool:
+    refs = list(PR_REF_RE.finditer(ln))
+    return any(b.start() - a.end() <= 60 and ORDER_WORD_RE.search(ln[a.end():b.start()])
+               for a, b in zip(refs, refs[1:]))
+
+
+def _conventions(rest: str, policy: Policy, known: set[str]) -> bool:
     """Read `names method; names method`. False if any clause is not in that
-    form, or a repo is given two methods."""
+    form, or a repo is given two methods.
+
+    Any word can be a repo name, so `atlas, cannot squash` has the same shape
+    as `atlas, birch squash`. A clause that lists more than one name is
+    therefore read only when every name is a repo the ledger shows elsewhere,
+    in its state table or an order constraint.
+    """
     clauses = [c.strip(" .") for c in rest.split(";") if c.strip(" .")]
     found: dict[str, str] = {}
     for clause in clauses:
@@ -192,9 +234,10 @@ def _conventions(rest: str, policy: Policy) -> bool:
         if not m:
             return False
         method = _method(m.group(2))
-        for repo in re.split(r"\s*,\s*|\s+and\s+", m.group(1)):
-            if repo.lower() in NOT_A_REPO:
-                return False
+        repos = [r.lower() for r in re.split(r"\s*,\s*|\s+and\s+", m.group(1))]
+        if len(repos) > 1 and not set(repos) <= known:
+            return False
+        for repo in repos:
             if found.get(repo, method) != method or policy.merge_conventions.get(repo, method) != method:
                 return False
             found[repo] = method
@@ -211,10 +254,12 @@ def _order(rest: str, policy: Policy) -> bool:
         return False
     between = [rest[a.end():b.start()].strip().lower() for a, b in zip(refs, refs[1:])]
     edges = rest[:refs[0].start()].strip() + rest[refs[-1].end():].strip(" .")
-    chain = [pr_key(r.group(1), int(r.group(2))) for r in refs]
-    if not edges and all(b in (",", "then", ", then", "and then", ", and then", "->", "→", "before") for b in between):
+    chain = [pr_key(r.group(1).lower(), int(r.group(2))) for r in refs]
+    if edges or len(set(chain)) != len(chain):
+        return False
+    if all(b in (",", "then", ", then", "and then", ", and then", "->", "\u2192", "before") for b in between):
         policy.order.append(chain)
-    elif not edges and len(refs) == 2 and between[0] in ("after", "only after"):
+    elif len(refs) == 2 and between[0] in ("after", "only after"):
         policy.order.append(chain[::-1])
     else:
         return False
@@ -225,31 +270,45 @@ def parse_ledger(text: str) -> tuple[Policy, list[dict[str, Any]]]:
     """Policy and state rows from a pipeline ledger.
 
     Two policy lines are read: `Merge conventions: names method; ...` and
-    `Order constraint: a #1, then b #2`. Any other line that looks like merge
-    policy goes to `policy.unread` whole. That is a line that names policy
-    (a constraint, a merge order, a merge method, conventions) together with
-    a merge method, a pull-request reference, or nothing else at all (a
-    heading), and any line outside the state table that puts an ordering
-    word next to a pull-request reference. The convention line is taken at
-    its word: a name in the repo position is a repo.
+    `Order constraint: a #1, then b #2`. Repo names are lowercased. Any other
+    line that looks like merge policy goes to `policy.unread` whole, and while
+    one is there every merge pauses for the owner. A line looks like policy
+    when:
+
+    - its label names order, a constraint, a convention, or a merge method,
+      strategy or order. The label is the text before the first colon or
+      spaced dash, or the whole of a line as short as a heading. Table cells
+      are checked the same way, state rows included;
+    - or, outside the state table, an ordering word (before, after, then,
+      first, until, depends, ...) sits between two pull-request references.
+
+    A sentence that states policy in running prose with neither of those is
+    not noticed. That is the limit of reading a ledger written for people.
     """
     policy = Policy()
-    rows = []
-    for raw in text.splitlines():
+    rows, rest = [], []
+    for raw in _lines(text):  # the state table first: it says which names are repos
         ln = _plain(raw)
         cells = [c.strip() for c in ln.strip("|").split("|")] if ln.startswith("|") else []
         ref = PR_REF_RE.fullmatch(cells[0]) if cells else None
         if ref and len(cells) >= 3:
             rows.append(_row(ref, cells))
-            continue
-        conv = re.fullmatch(r"(?i)merge conventions?\s*:\s*(.*)", ln)
+            if any(_looks_like_policy(c) for c in cells[1:]):
+                policy.unread.append(" ".join(ln.split())[:160])
+        else:
+            rest.append((ln, cells))
+    held = []  # convention lines wait until the order lines have named their repos too
+    for ln, cells in rest:
         order = re.fullmatch(r"(?i)order constraints?\s*:\s*(.*)", ln)
-        if (conv and _conventions(conv.group(1), policy)) or (order and _order(order.group(1), policy)):
+        if re.fullmatch(r"(?i)merge conventions?\s*:\s*(.*)", ln):
+            held.append(ln)
+        elif order and _order(order.group(1), policy):
             continue
-        named = POLICY_NAME_RE.search(ln)
-        heading = named and len(re.sub(r"[^a-z]", "", ln.lower())) <= len(re.sub(r"[^a-z]", "", named.group(0).lower())) + 12
-        if (conv or order or (named and (METHOD_WORD_RE.search(ln) or PR_REF_RE.search(ln) or heading))
-                or (PR_REF_RE.search(ln) and ORDER_WORD_RE.search(ln))):
+        elif order or any(_looks_like_policy(c) for c in (cells or [ln])) or (not cells and _orders_two_prs(ln)):
+            policy.unread.append(" ".join(ln.split())[:160])
+    known = {r["repo"].lower() for r in rows} | {k.split("#")[0] for chain in policy.order for k in chain}
+    for ln in held:
+        if not _conventions(ln.split(":", 1)[1], policy, known):
             policy.unread.append(" ".join(ln.split())[:160])
     return policy, rows
 
@@ -287,6 +346,9 @@ def load_reviews(directory: Path) -> list[dict[str, Any]]:
         if not m:
             continue
         rec = parse_review(path.read_text(), reviewer=f"file:{path.name}", round_hint=int(m["round"]))
+        if rec["round"] != int(m["round"]):  # the text names another round than the file: do not trust either
+            rec.update(round=int(m["round"]), verdict="UNPARSED", head="", trailer=False,
+                       required_method=None, conditions="")
         rec["key"] = pr_key(m["repo"], int(m["num"]))
         rec["repo"] = m["repo"]
         rec["number"] = int(m["num"])

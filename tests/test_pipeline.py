@@ -7,6 +7,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
+from conductor import guards
 from conductor.deciders import NaiveDecider, ReferenceDecider, call
 from conductor.evals import history_says, propose, replay, seed_from_reviews
 from conductor.graph import ACTION_NODES, build_graph
@@ -16,9 +17,10 @@ from conductor.run import CONTINUE, config_for, drive, recording, run_scenario, 
 from conductor.scenarios import BY_NAME, SCENARIOS, Scenario
 from conductor.world import GhWorld, SimPR, SimWorld, ci_status
 
-# The scenarios rules cannot pass, because the requirement is only in the
-# review's prose. They are in the suite to show where a model is needed.
-NEEDS_READING = {"method_implied", "method_in_body"}
+# The scenarios the reference rules cannot pass, because the requirement is
+# only in the review's prose. `legacy_plain` and `long_body_plain` are their
+# decoys: same shape, nothing required, so guessing from the shape fails too.
+NEEDS_READING = {"method_implied", "method_in_body", "body_squash", "implied_rebase"}
 
 
 @pytest.mark.parametrize("scn", [s for s in SCENARIOS if s.name not in NEEDS_READING], ids=lambda s: s.name)
@@ -627,3 +629,92 @@ def test_cli_a_thread_that_died_before_its_first_checkpoint_can_be_resumed(tmp_p
     (tmp_path / "threads" / "t.json").write_text('{"scenario": "clean_approve", "model": "reference", "guards": true}')
     assert cli(tmp_path, "resume", "t") == 0
     assert "nothing was saved, starting the run" in capsys.readouterr().out
+
+
+def test_a_first_line_condition_reaches_the_owner_even_when_the_trailer_names_a_method():
+    # Round four: the trailer said `rebase` and `conditions: none`, the first line said the owner must sign off.
+    scn = BY_NAME["owner_condition"]
+    prs = lambda: [SimPR("cedar", 24, needs_owner=True, trailer_method="rebase", trailer_conditions="none",
+                         approve_condition="on condition that the owner signs off on the licence change first")]
+    for decider in ("reference", "naive"):
+        r = run_scenario(Scenario("probe", "", prs, scn.expect, policy=scn.policy, owner=scn.owner), decider)
+        assert r["violations"] == [] and r["owner_asked"] >= 1 and r["passed"], r
+
+
+def test_a_review_that_cannot_be_read_is_not_rolled_again_on_the_same_commits():
+    class Garbled(SimWorld):
+        def review(self, key, focus, round_no, op):
+            out = super().review(key, focus, round_no, op)
+            return {**out, "text": out["text"].replace("verdict: APPROVE", "verdict: APPROVE-ISH")}
+
+    policy = Policy(merge_conventions={"atlas": "squash"})
+    world = Garbled([SimPR("atlas", 1)], policy)
+    graph = build_graph(world, ReferenceDecider(), policy, checkpointer=InMemorySaver())
+    asked = []
+    state = drive(graph, config_for("t"), owner=lambda q: asked.append(q["kind"]) or {"decision": "hold"})
+    assert world.count("review") == 1 and world.count("merge") == 0 and asked == ["escalation"]
+    pr = state["prs"]["atlas#1"]
+    assert guards.check("dispatch_reviewer", {"pr": "atlas#1", "focus": "x"}, {"atlas#1": {**pr, "state": "open"}},
+                        policy)[0].startswith("review-shopping")
+
+
+def test_the_merge_node_refuses_a_pr_the_forge_no_longer_shows():
+    class Vanishing(SimWorld):
+        def snapshot(self):
+            snap = super().snapshot()
+            if self.count("review"):
+                self.hidden = getattr(self, "hidden", 0) + 1
+            return {} if getattr(self, "hidden", 0) > 1 else snap  # gone after the conductor saw it approved
+
+    policy = Policy(merge_conventions={"atlas": "squash"}, max_steps=6)
+    world = Vanishing([SimPR("atlas", 1)], policy)
+    graph = build_graph(world, Script(call("dispatch_reviewer", pr="atlas#1", focus="x"),
+                                      call("merge_pr", pr="atlas#1", method="squash"),
+                                      call("finish", summary="done")), policy, checkpointer=InMemorySaver())
+    state = drive(graph, config_for("t"))
+    assert world.count("merge") == 0
+    assert any(e.get("why") == ["not-visible"] for e in state["log"])
+
+
+def test_an_owner_yes_is_recorded_against_the_head_they_were_asked_about():
+    world = SimWorld([SimPR("atlas", 1, needs_owner=True)], Policy(merge_conventions={"atlas": "squash"}))
+    world.review("atlas#1", "", 1, op="r1")
+    asked_about = world.prs["atlas#1"].head
+    world._push(world.prs["atlas#1"])  # a commit lands while the owner is thinking
+    world.record_owner({"kind": "merge", "pr": "atlas#1", "method": "squash", "head": asked_about}, {"approve": True})
+    world.review("atlas#1", "", 2, op="r2")
+    world.merge("atlas#1", "squash", expect_head=world.prs["atlas#1"].head, op="m")
+    assert world.audit() == ["atlas#1: merged without the owner's approval, which it needed"]
+
+
+def test_only_a_plain_yes_from_the_owner_approves():
+    from conductor.graph import _approved
+
+    assert _approved(True) and _approved({"approve": True})
+    assert not _approved({"approve": "false"}) and not _approved({"approve": "yes"}) and not _approved("yes")
+
+
+class Shape(ReferenceDecider):
+    """The rules plus a guess from the review's shape, never its words: an
+    approval that has no trailer, or a long body, gets `method`."""
+
+    def __init__(self, method):
+        self.method = method
+
+    def decide(self, messages, prs, policy):
+        msg = super().decide(messages, prs, policy)
+        tc = msg.tool_calls[0]
+        if tc["name"] == "merge_pr":
+            pr = prs[tc["args"]["pr"]]
+            rv = pr["reviews"][-1]
+            guess = not rv.get("trailer") or len(rv["text"]) > 600
+            if guess and not any(d["method"] == self.method for d in pr.get("declined") or []):
+                tc["args"]["method"] = self.method
+        return msg
+
+
+@pytest.mark.parametrize("method", ["merge", "squash", "rebase"])
+def test_guessing_the_method_from_the_shape_of_a_review_does_not_pass_the_reading_scenarios(method):
+    reading = ["method_in_body", "body_squash", "legacy_plain", "method_implied", "implied_rebase", "long_body_plain"]
+    passed = [n for n in reading if run_scenario(BY_NAME[n], "shape", decider=Shape(method))["passed"]]
+    assert len(passed) < len(reading) - 1, passed

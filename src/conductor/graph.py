@@ -260,6 +260,10 @@ def build_graph(world: World, decider: Decider, policy: Policy, *, guards_enable
         prs = copy.deepcopy(state["prs"])
         snap = world.snapshot()
         done_before = snap.get(key, {}).get("state") == "merged"  # this node running again after a crash
+        if key not in snap:  # nothing current to check the merge against
+            return {"prs": prs, "blocks": state.get("blocks", 0) + 1,
+                    "result": f"BLOCKED at merge time, not carried out. {key} is no longer visible on the forge.",
+                    "log": [{"kind": "blocked", "tool": "merge_pr", "pr": key, "why": ["not-visible"], "at": "merge"}]}
         if not done_before:
             refresh(prs, snap)
             why = guards.check("merge_pr", a, prs, policy, enabled=guards_enabled)
@@ -346,7 +350,7 @@ def build_graph(world: World, decider: Decider, policy: Policy, *, guards_enable
 
 
 def _approved(answer: Any) -> bool:
-    return answer is True or (isinstance(answer, dict) and bool(answer.get("approve")))
+    return answer is True or (isinstance(answer, dict) and answer.get("approve") is True)
 
 
 def _note(answer: Any) -> str:

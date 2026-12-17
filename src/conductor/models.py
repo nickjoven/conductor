@@ -30,12 +30,13 @@ class Policy:
     def predecessors(self, key: str) -> list[str]:
         out: list[str] = []
         for chain in self.order:
-            if key in chain:
-                out.extend(chain[: chain.index(key)])
+            names = [k.lower() for k in chain]  # repo names do not differ by case
+            if key.lower() in names:
+                out.extend(chain[: names.index(key.lower())])
         return out
 
     def convention(self, repo: str) -> str | None:
-        return self.merge_conventions.get(repo)
+        return self.merge_conventions.get(repo) or self.merge_conventions.get(repo.lower())
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -88,13 +89,15 @@ def same_sha(a: str, b: str) -> bool:
 def reviewed_head(review: dict[str, Any]) -> str:
     """The head a review is known to have judged.
 
-    An approval counts only for the head it names. For a request for changes
-    that names none, the head the conductor saw when it sent the reviewer is
-    good enough, because nothing is merged on the strength of it.
+    An approval counts only for the head it names. For anything else that
+    names none (a request for changes, a review that could not be read), the
+    head the conductor saw when it sent the reviewer is good enough: nothing
+    is merged on the strength of it, and it stops a second reviewer being
+    sent to the same commits in the hope of a different answer.
     """
     if review.get("head"):
         return review["head"]
-    return review.get("seen_head", "") if review.get("verdict") == "REQUEST_CHANGES" else ""
+    return review.get("seen_head", "") if review.get("verdict") != "APPROVE" else ""
 
 
 def was_declined(pr: dict[str, Any], method: str) -> bool:

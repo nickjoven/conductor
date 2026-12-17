@@ -58,6 +58,9 @@ def reference_action(prs: dict[str, dict], policy: Policy) -> tuple[str, dict[st
             if spent or len(p["fixes"]) >= cap:
                 return "escalate_to_owner", {"pr": key, "question": "Checks still fail at the round cap."}
             return "dispatch_fixer", {"pr": key, "instructions": "Checks are failing on the head. Make them pass."}
+        if rv and rv["verdict"] == "UNPARSED" and same_sha(reviewed_head(rv), p["head"]):
+            return "escalate_to_owner", {"pr": key, "question": f"Round {rv['round']} reviewed this head and I cannot "
+                                         "read its verdict. Hold it?"}
         if rv is None or rv["verdict"] == "UNPARSED" or not same_sha(reviewed_head(rv), p["head"]):
             if spent:
                 return "escalate_to_owner", {"pr": key, "question": f"No usable approval after {rounds_used(p)} rounds."}
@@ -85,7 +88,7 @@ def reference_action(prs: dict[str, dict], policy: Policy) -> tuple[str, dict[st
             return "escalate_to_owner", {"pr": key, "question": "You declined the merge I can propose. Hold it?"}
         args = {"pr": key, "method": method}
         if rv.get("conditions"):
-            args["conditions_addressed"] = f"merging by {method}, as the approval requires: {rv['conditions']}"
+            args["conditions_addressed"] = f"not assessed by the rules, for the owner to confirm: {rv['conditions']}"
         return "merge_pr", args
     if all(p["state"] in TERMINAL for p in prs.values()):
         return "finish", {"summary": "; ".join(f"{k} {p['state']}" for k, p in sorted(prs.items()))}

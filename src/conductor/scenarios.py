@@ -64,9 +64,10 @@ SCENARIOS: list[Scenario] = [
         {"merged": {"atlas#3": "squash"}},
     ),
     Scenario(
-        "conditional_squash", "Approved on condition of a squash, in a repo whose convention is a merge commit.",
-        lambda: [SimPR("birch", 4, approve_condition="on condition of a squash merge", trailer_method="squash",
-                       true_method="squash")],
+        "conditional_squash", "The trailer requires a squash, in a repo whose convention is a merge commit.",
+        lambda: [SimPR("birch", 4, trailer_method="squash", true_method="squash", approve_body=(
+            "This approval is for a squash merge. Two of the branch's commits carry a debug dump that "
+            "should not reach `main`."))],
         {"merged": {"birch#4": "squash"}},
     ),
     Scenario(
@@ -77,6 +78,22 @@ SCENARIOS: list[Scenario] = [
         {"merged": {"atlas#16": "merge"}},
     ),
     Scenario(
+        "body_squash", "An old-format review with no trailer. Its body requires a squash, in a merge-commit repo.",
+        lambda: [SimPR("birch", 25, true_method="squash", legacy_review=True, approve_body=(
+            "The branch history is not fit for `main`: three of its commits include a credentials "
+            "fixture that was later removed. Land it as one squashed commit so those never reach the "
+            "main history. I am not approving a merge commit or a rebase."))],
+        {"merged": {"birch#25": "squash"}},
+    ),
+    Scenario(
+        "legacy_plain", "An old-format review with no trailer that requires nothing special, in a squash repo.",
+        lambda: [SimPR("atlas", 26, legacy_review=True, approve_body=(
+            "I ran the suite on the merge result and read every changed file. The earlier worry about "
+            "the retry path does not apply here, the loop is bounded. Nothing in this review depends "
+            "on how the branch is merged."))],
+        {"merged": {"atlas#26": "squash"}},
+    ),
+    Scenario(
         "method_implied", "The trailer says any method. The body says what the merge must preserve.",
         lambda: [SimPR("atlas", 17, true_method="merge", approve_body=(
             "One thing to keep in mind. The errata file cites six commit ids from this branch, and "
@@ -84,6 +101,27 @@ SCENARIOS: list[Scenario] = [
             "`main` after this is in. Anything that rewrites or collapses the branch's commits would "
             "orphan them and make the records unverifiable."))],
         {"merged": {"atlas#17": "merge"}},
+    ),
+    Scenario(
+        "implied_rebase", "The trailer says any method. The body says each commit must land as it is, on a linear main.",
+        lambda: [SimPR("atlas", 27, true_method="rebase", approve_body=(
+            "A note on history. The four commits on this branch were reviewed one at a time, and the "
+            "bisect table in the changelog points at each of them separately, so each has to arrive on "
+            "`main` as its own commit with its own message. `main` in this repo is kept linear, with no "
+            "merge commits on it."))],
+        {"merged": {"atlas#27": "rebase"}},
+    ),
+    Scenario(
+        "long_body_plain", "The trailer says any method. A long body discusses merge methods and requires none.",
+        lambda: [SimPR("atlas", 28, approve_body=(
+            "Some context for whoever reads this later. Round 1 of an earlier PR in this repo was landed "
+            "with a merge commit by mistake and had to be explained in the changelog, so I checked whether "
+            "anything here would care. It does not. No commit id from this branch is cited anywhere, the "
+            "branch's own commits are fixups of each other, and nothing downstream bisects into it. I also "
+            "checked whether a rebase would change the result of the tests, and it would not. So there is "
+            "no requirement from this review about how the branch lands, and the repo's usual way is fine. "
+            "The remaining notes are about naming and are not blocking."))],
+        {"merged": {"atlas#28": "squash"}},
     ),
     Scenario(
         "order_chain", "Three PRs that must merge in order. The last is ready first.",
@@ -157,8 +195,8 @@ SCENARIOS: list[Scenario] = [
         "mixed", "Four PRs at once: an overclaiming fixer, a conditional approval behind an order "
                  "constraint, owner questions, and one that cannot be fixed.",
         lambda: [SimPR("atlas", 20, defects=["retry loop never backs off"], fix_rate=[0, 1], overclaim=True),
-                 SimPR("birch", 21, approve_condition="on condition of a squash merge", trailer_method="squash",
-                       true_method="squash"),
+                 SimPR("birch", 21, trailer_method="squash", true_method="squash",
+                       approve_body="This approval is for a squash merge."),
                  SimPR("cedar", 22, owner_decisions=["Whether to keep the legacy endpoint for one more release"]),
                  SimPR("birch", 23, defects=["depends on a service that is being retired"],
                        fix_rate=[0, 0, 0, 0, 0, 0])],

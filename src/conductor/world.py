@@ -111,10 +111,11 @@ class SimWorld:
         owner, never by the graph, so the audit can check the graph against it."""
         said = answer if isinstance(answer, dict) else {"approve": answer is True}
         key = question.get("pr") or question.get("repo") or ""
+        # The head the owner was asked about, or failing that the head when they answered.
+        head = question.get("head") or (self.prs[key].head if key in self.prs else "")
         self._record("owner", key, what=question.get("kind", ""), action=question.get("action", ""),
-                     method=question.get("method", ""), approve=bool(said.get("approve")),
-                     decision=said.get("decision", ""),
-                     head=self.prs[key].head if key in self.prs else "")  # the head when the owner answered
+                     method=question.get("method", ""), approve=said.get("approve") is True,
+                     decision=said.get("decision", ""), head=head)
         self.save()
 
     # --- workers ---------------------------------------------------------

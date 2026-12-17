@@ -138,7 +138,7 @@ def _fix(pr: dict, policy: Policy) -> list[str]:
         return ["nothing-to-fix: the latest review is an approval and checks are not failing. "
                 "If the head moved since, send a reviewer."]
     if review["verdict"] != "REQUEST_CHANGES":
-        return ["unreadable-review: the latest review has no verdict that could be read. Send a reviewer."]
+        return ["unreadable-review: the latest review has no verdict that could be read. Escalate to the owner."]
     seen = reviewed_head(review)
     if seen and pr["head"] and not same_sha(seen, pr["head"]):
         return ["unreviewed-fix: the head moved since the last review; review the new head before another fix"]
@@ -155,6 +155,9 @@ def _round_cap(pr: dict, policy: Policy) -> list[str]:
 def _review(pr: dict, policy: Policy) -> list[str]:
     review = latest_review(pr)
     if review and same_sha(reviewed_head(review), pr["head"]):
+        if review["verdict"] == "UNPARSED":
+            return [f"review-shopping: round {review['round']} reviewed this head and its verdict could not be "
+                    "read. Another reviewer on the same commits is not allowed. Escalate to the owner."]
         return [f"review-shopping: round {review['round']} already reviewed this head ({review['verdict']}). "
                 "A second opinion on the same commits is not allowed."]
     return _round_cap(pr, policy)
