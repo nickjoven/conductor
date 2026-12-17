@@ -60,6 +60,51 @@ def test_order_constraint():
     assert guards.check("merge_pr", {"pr": "birch#2", "method": "merge"}, prs, POLICY) == []
 
 
+def test_a_predecessor_nobody_can_see_is_not_assumed_merged():
+    second = pr("birch#2", reviews=[rv()])
+    why = guards.check("merge_pr", {"pr": "birch#2", "method": "merge"}, {"birch#2": second}, POLICY)
+    assert rule(why) == ["order"] and "nothing shows that atlas#1 is merged" in why[0]
+
+
+def test_an_approval_that_names_no_head_supports_no_merge():
+    assert rule(merge(pr(reviews=[rv(head="")]))) == ["no-head"]
+    assert rule(merge(pr(head="", reviews=[rv()]))) == ["no-head"]
+    assert rule(merge(pr(head="aaaa111", reviews=[rv(head="aaaa11")]))) == ["stale-approval"]  # six characters
+
+
+def test_sha_case_does_not_matter():
+    assert merge(pr(head="aaaa111deadbeef", reviews=[rv(head="AAAA111")])) == []
+
+
+def test_unknown_check_state_blocks_and_no_checks_does_not():
+    assert rule(merge(pr(ci="unknown", reviews=[rv()]))) == ["ci-unknown"]
+    assert rule(merge(pr(ci="", reviews=[rv()]))) == ["ci-unknown"]
+    assert merge(pr(ci="none", reviews=[rv()])) == []
+
+
+def test_a_method_the_review_rules_out_is_blocked():
+    p = pr(reviews=[rv(forbidden_methods=["squash"])])
+    assert rule(merge(p, "squash")) == ["method"]
+    assert merge(p, "rebase") == []
+
+
+def test_a_merge_the_owner_declined_is_not_proposed_again():
+    p = pr(reviews=[rv()], declined={"head": "aaaa111", "method": "merge"})
+    assert rule(merge(p, "merge")) == ["owner-declined"]
+    assert merge(p, "squash") == []
+    p["head"] = "bbbb222"
+    p["reviews"] = [rv(head="bbbb222")]
+    assert merge(p, "merge") == []
+
+
+def test_arguments_must_be_text():
+    prs = {"atlas#1": pr()}
+    for bad in (["atlas#1"], {"k": 1}, 7):
+        assert "plain text" in guards.check("dispatch_reviewer", {"pr": bad}, prs, POLICY, enabled=False)[0]
+    assert "needs: pr" in guards.check("dispatch_reviewer", {"pr": None}, prs, POLICY, enabled=False)[0]
+    assert "object" in guards.check("dispatch_reviewer", "atlas#1", prs, POLICY, enabled=False)[0]
+
+
 def test_review_requirement_fixes_the_method():
     p = pr("birch#2", reviews=[rv(conditions="on condition of a squash merge", required_method="squash")])
     prs = {"birch#2": p, "atlas#1": pr("atlas#1", state="merged")}
@@ -88,10 +133,60 @@ def test_parsed_requirement_needs_no_owner():
     assert guards.ask_owner("merge_pr", {"pr": p["key"], "method": "merge"}, {p["key"]: p}, POLICY) == ""
 
 
+def ask(p, method, policy=POLICY):
+    return guards.ask_owner("merge_pr", {"pr": p["key"], "method": method}, {p["key"]: p}, policy)
+
+
+def test_what_code_cannot_settle_goes_to_the_owner():
+    assert "no merge convention is recorded for cedar" in ask(pr("cedar#3", reviews=[rv()]), "merge")
+    assert "mentions rebase" in ask(pr(reviews=[rv(hinted_methods=["rebase"])]), "squash")
+    assert ask(pr(reviews=[rv(hinted_methods=["squash"])]), "squash") == ""
+    licence = rv(conditions="on condition that the owner signs off", conditions_extra="on condition that the owner signs off")
+    assert "condition code cannot check" in ask(pr(reviews=[licence]), "squash")
+    assert "still lists 1 blocking item" in ask(pr(reviews=[rv(blocking=["a bug"])]), "squash")
+    vague = Policy(merge_conventions={"atlas": "squash"}, unread=["order constraint: see the planning doc"])
+    assert "could not be read" in ask(pr(reviews=[rv()]), "squash", vague)
+
+
+def fix(p, policy=POLICY):
+    return guards.check("dispatch_fixer", {"pr": p["key"], "instructions": "x"}, {p["key"]: p}, policy)
+
+
 def test_fix_needs_something_to_fix():
-    assert rule(guards.check("dispatch_fixer", {"pr": "atlas#1", "instructions": "x"}, {"atlas#1": pr()}, POLICY)) == ["nothing-to-fix"]
-    approved = pr(reviews=[rv()])
-    assert rule(guards.check("dispatch_fixer", {"pr": "atlas#1", "instructions": "x"}, {"atlas#1": approved}, POLICY)) == ["nothing-to-fix"]
+    assert rule(fix(pr())) == ["nothing-to-fix"]
+    assert rule(fix(pr(reviews=[rv()]))) == ["nothing-to-fix"]
+    # An approval of an older head is still no reason to send a fixer. The new head needs a reviewer.
+    assert rule(fix(pr(head="bbbb222", reviews=[rv(head="aaaa111")]))) == ["nothing-to-fix"]
+    assert rule(fix(pr(reviews=[rv(head="")]))) == ["nothing-to-fix"]
+    assert rule(fix(pr(reviews=[rv("UNPARSED", head="")]))) == ["unreadable-review"]
+
+
+def test_a_request_for_changes_with_no_head_can_still_be_fixed_once():
+    p = pr(reviews=[rv("REQUEST_CHANGES", head="", seen_head="aaaa111")])
+    assert fix(p) == []
+    assert rule(guards.check("dispatch_reviewer", {"pr": "atlas#1"}, {"atlas#1": p}, POLICY)) == ["review-shopping"]
+    p["head"] = "bbbb222"  # the fixer pushed
+    assert rule(fix(p)) == ["unreviewed-fix"]
+    assert guards.check("dispatch_reviewer", {"pr": "atlas#1"}, {"atlas#1": p}, POLICY) == []
+
+
+def test_a_blocked_fixer_is_not_sent_again_until_the_owner_answers():
+    p = pr(reviews=[rv("REQUEST_CHANGES")], fixes=[{"worker": "fixer-2", "blocked": True}])
+    assert rule(fix(p)) == ["fixer-blocked"]
+    p["fixes"][-1]["answered"] = True
+    assert fix(p) == []
+
+
+def test_fixes_are_capped_even_while_checks_stay_red():
+    p = pr(ci="failing", fixes=[{"worker": "fixer-1", "blocked": False}, {"worker": "fixer-2", "blocked": False}])
+    assert rule(fix(p)) == ["round-cap"]
+    p["extra_rounds"] = 1
+    assert fix(p) == []
+
+
+def test_reviews_are_capped_too():
+    p = pr(head="cccc333", reviews=[rv("REQUEST_CHANGES"), rv("REQUEST_CHANGES", head="bbbb222")])
+    assert rule(guards.check("dispatch_reviewer", {"pr": "atlas#1"}, {"atlas#1": p}, POLICY)) == ["round-cap"]
 
 
 def test_no_second_fix_before_the_first_is_reviewed():

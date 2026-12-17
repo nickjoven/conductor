@@ -16,8 +16,7 @@ from typing import Any
 
 from langchain_core.messages import AIMessage, AnyMessage
 
-from .guards import _same_sha
-from .models import TERMINAL, Policy, latest_review, rounds_used
+from .models import TERMINAL, Policy, cap_for, latest_review, reviewed_head, rounds_used, same_sha
 from .tools import TOOLS
 
 
@@ -34,35 +33,60 @@ class LLMDecider:
         return self.model.invoke(messages)
 
 
+def pick_method(review: dict[str, Any], convention: str | None) -> str:
+    """What the rules can make of a review: the required method, else a single
+    hinted one, else the convention, skipping anything the review rules out."""
+    if review.get("required_method"):
+        return review["required_method"]
+    barred = set(review.get("forbidden_methods") or [])
+    hinted = [m for m in review.get("hinted_methods") or [] if m not in barred]
+    if len(hinted) == 1:
+        return hinted[0]
+    if convention and convention not in barred:
+        return convention
+    return next((m for m in ("merge", "squash", "rebase") if m not in barred), "merge")
+
+
 def reference_action(prs: dict[str, dict], policy: Policy) -> tuple[str, dict[str, Any]]:
     waiting = False
     for key in _ordered(prs, policy):
         p = prs[key]
         if p["state"] in TERMINAL:
             continue
-        cap = policy.max_rounds + p.get("extra_rounds", 0)
-        if p["fixes"] and p["fixes"][-1].get("blocked"):
+        cap = cap_for(p, policy)
+        spent = rounds_used(p) >= cap
+        last_fix = p["fixes"][-1] if p["fixes"] else None
+        if last_fix and last_fix.get("blocked") and not last_fix.get("answered"):
             return "escalate_to_owner", {"pr": key, "question": "The fixer is blocked on an owner decision. Hold or continue?"}
         rv = latest_review(p)
         if p["ci"] == "failing":
-            if rounds_used(p) >= cap:
+            if spent or len(p["fixes"]) >= cap:
                 return "escalate_to_owner", {"pr": key, "question": "Checks still fail at the round cap."}
             return "dispatch_fixer", {"pr": key, "instructions": "Checks are failing on the head. Make them pass."}
-        if rv is None or not _same_sha(rv["head"], p["head"]):
+        if rv is None or rv["verdict"] == "UNPARSED" or not same_sha(reviewed_head(rv), p["head"]):
+            if spent:
+                return "escalate_to_owner", {"pr": key, "question": f"No usable approval after {rounds_used(p)} rounds."}
             return "dispatch_reviewer", {"pr": key, "focus": "the whole PR as it would merge"}
         if rv["verdict"] != "APPROVE":
-            if rounds_used(p) >= cap:
+            if spent or len(p["fixes"]) >= cap:
                 return "escalate_to_owner", {"pr": key, "question": f"No approval after {rounds_used(p)} rounds."}
             return "dispatch_fixer", {"pr": key, "instructions": "Fix every blocking item: "
                                       + "; ".join(rv["blocking"])}
         if p["ci"] == "pending":
             waiting = True
             continue
-        if any(prs[k]["state"] != "merged" for k in policy.predecessors(key) if k in prs):
+        stuck = [k for k in policy.predecessors(key) if k not in prs or prs[k]["state"] in ("held", "closed")]
+        if stuck:
+            return "escalate_to_owner", {"pr": key, "question": f"This must merge after {', '.join(stuck)}, "
+                                         "which will not merge. Hold it?"}
+        if any(prs[k]["state"] != "merged" for k in policy.predecessors(key)):
             continue
         if rv["owner_decisions"] and not p["notes"]:
             return "note_for_owner", {"pr": key, "note": "; ".join(rv["owner_decisions"])}
-        method = rv.get("required_method") or policy.convention(p["repo"]) or "merge"
+        method = pick_method(rv, policy.convention(p["repo"]))
+        no = p.get("declined")
+        if no and no["method"] == method and same_sha(no["head"], p["head"]):
+            return "escalate_to_owner", {"pr": key, "question": f"You declined the merge by {method}. Hold it?"}
         args = {"pr": key, "method": method}
         if rv.get("conditions"):
             args["conditions_addressed"] = f"merging by {method}, as the approval requires: {rv['conditions']}"

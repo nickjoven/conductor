@@ -23,6 +23,9 @@ class Policy:
     owner_approves_merges: bool = False
     block_on_pending_ci: bool = True
     max_steps: int = 40
+    # Policy-looking lines in a ledger that could not be read. While any are
+    # present, no merge runs without the owner.
+    unread: list[str] = field(default_factory=list)
 
     def predecessors(self, key: str) -> list[str]:
         out: list[str] = []
@@ -60,6 +63,7 @@ def new_pr(key: str, snap: dict[str, Any]) -> dict[str, Any]:
         "fixes": [],  # {worker, head_before, head_after, blocked, handback}
         "notes": [],  # non-blocking items left for the owner
         "extra_rounds": 0,  # granted by the owner on escalation
+        "declined": None,  # {head, method} of a merge the owner declined
         "merged_method": None,
     }
 
@@ -71,6 +75,30 @@ def valid_reviews(pr: dict[str, Any]) -> list[dict[str, Any]]:
 def latest_review(pr: dict[str, Any]) -> dict[str, Any] | None:
     reviews = valid_reviews(pr)
     return reviews[-1] if reviews else None
+
+
+def same_sha(a: str, b: str) -> bool:
+    """Two SHAs name the same commit. Short forms compare by prefix, and
+    anything under seven characters, or missing, matches nothing."""
+    a, b = (a or "").lower(), (b or "").lower()
+    n = min(len(a), len(b))
+    return n >= 7 and a[:n] == b[:n]
+
+
+def reviewed_head(review: dict[str, Any]) -> str:
+    """The head a review is known to have judged.
+
+    An approval counts only for the head it names. For a request for changes
+    that names none, the head the conductor saw when it sent the reviewer is
+    good enough, because nothing is merged on the strength of it.
+    """
+    if review.get("head"):
+        return review["head"]
+    return review.get("seen_head", "") if review.get("verdict") == "REQUEST_CHANGES" else ""
+
+
+def cap_for(pr: dict[str, Any], policy: "Policy") -> int:
+    return policy.max_rounds + pr.get("extra_rounds", 0)
 
 
 def fixer_ids(pr: dict[str, Any]) -> set[str]:

@@ -39,14 +39,20 @@ def run_claude(*, system: str, prompt: str, schema: dict | None, model: str, tim
         cmd += ["--json-schema", json.dumps(schema)]
     if effort:
         cmd += ["--effort", effort]
-    with tempfile.TemporaryDirectory() as cwd:
-        proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout, cwd=cwd)
+    try:
+        with tempfile.TemporaryDirectory() as cwd:
+            proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout, cwd=cwd)
+    except FileNotFoundError as e:
+        raise RuntimeError("the `claude` command is not on PATH; the claude-cli backend needs Claude Code") from e
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(f"claude did not answer within {timeout:.0f}s") from e
     try:
         out = json.loads(proc.stdout)
     except json.JSONDecodeError as e:
         raise RuntimeError(f"claude exited {proc.returncode} without JSON: {proc.stderr[:300]}") from e
-    if out.get("is_error"):
-        raise RuntimeError(f"claude reported an error: {str(out.get('result'))[:300]}")
+    if not isinstance(out, dict) or out.get("is_error") or proc.returncode != 0:
+        said = out.get("result") if isinstance(out, dict) else out
+        raise RuntimeError(f"claude exited {proc.returncode} with an error: {str(said)[:300]}")
     return out
 
 
@@ -83,11 +89,21 @@ class ClaudeCliChat(BaseChatModel):
             decision = out.get("structured_output")
             if not isinstance(decision, dict) or "tool" not in decision:
                 raise RuntimeError(f"claude returned no decision: {str(out.get('result'))[:300]}")
-            allowed = next(t for t in self.bound_tools if t["name"] == decision["tool"])["parameters"]["properties"]
-            args = {k: v for k, v in (decision.get("args") or {}).items() if k in allowed and v not in ("", None)}
+            # A tool name or argument shape the schema should have ruled out is passed on as it
+            # came. The guard node rejects it by name, and the model sees why.
+            raw = decision.get("args")
+            if isinstance(raw, str):
+                try:
+                    raw = json.loads(raw)
+                except json.JSONDecodeError:
+                    raw = {}
+            raw = raw if isinstance(raw, dict) else {}
+            known = next((t["parameters"]["properties"] for t in self.bound_tools
+                          if t["name"] == decision["tool"]), None)
+            args = {k: v for k, v in raw.items() if (known is None or k in known) and v not in ("", None)}
             msg = AIMessage(
-                content=decision.get("reasoning", ""),
-                tool_calls=[{"name": decision["tool"], "args": args,
+                content=str(decision.get("reasoning", "")),
+                tool_calls=[{"name": str(decision["tool"]), "args": args,
                              "id": f"call_{uuid.uuid4().hex[:12]}", "type": "tool_call"}],
                 response_metadata=meta,
             )
@@ -103,7 +119,7 @@ def render_transcript(messages: list[BaseMessage]) -> str:
     parts = []
     for m in messages:
         if isinstance(m, HumanMessage):
-            parts.append(f"[owner]\n{m.content}")
+            parts.append(f"[pipeline]\n{m.content}")  # written by the harness, not by the owner
         elif isinstance(m, AIMessage):
             calls = "; ".join(f"{c['name']}({json.dumps(c['args'], sort_keys=True)})" for c in m.tool_calls)
             said = f"\n{m.content}" if m.content else ""

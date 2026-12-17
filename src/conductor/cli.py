@@ -19,8 +19,8 @@ from . import evals
 from .graph import board, build_graph
 from .ledger import load_reviews, parse_ledger
 from .llm import make_decider
-from .models import Policy
-from .run import config_for, drive, score
+from .models import Policy, new_pr
+from .run import config_for, drive, recording, score
 from .scenarios import BY_NAME, SCENARIOS
 from .world import GhWorld, SimWorld
 
@@ -85,24 +85,37 @@ def cmd_sim(a: argparse.Namespace) -> int:
     sd = state_dir(a.state_dir)
     thread = a.thread or uuid.uuid4().hex[:8]
     meta = {"scenario": a.scenario, "model": a.model, "guards": not a.no_guards}
+    if (sd / "threads" / f"{thread}.json").exists():
+        print(f"thread {thread} already holds a run; answer it with `conductor resume {thread}` "
+              "or pick another --thread", file=sys.stderr)
+        return 2
     (sd / "threads" / f"{thread}.json").write_text(json.dumps(meta))
     scn, world, graph = _open(sd, thread, meta)
     world.save()
     print(f"scenario {scn.name}: {scn.about}\nthread {thread}; model {a.model}; guards {'on' if meta['guards'] else 'OFF'}\n")
-    state = drive(graph, config_for(thread), owner=None if a.pause else _owner(scn), on_update=printer)
+    state = drive(graph, config_for(thread), owner=None if a.pause else _owner(scn, world), on_update=printer)
     code = report(scn.name, world, state, scn.policy)
-    if state.get("__interrupt__"):
-        print(f"\nanswer with: conductor resume {thread} --approve | --deny | --hold | --continue")
+    _hint(thread, state)
     return code
 
 
-def _owner(scn):
+def _owner(scn, world):
     def answer(q: dict[str, Any]) -> Any:
         ans = scn.answer(q)
-        print(f"  owner     asked ({q['kind']}): {q.get('question') or q.get('action') or q.get('pr')}\n"
+        print(f"  owner     asked ({q['kind']}): {q.get('question') or q.get('reason') or q.get('action')}\n"
               f"            answers: {json.dumps(ans)}")
         return ans
-    return answer
+    return recording(world, answer)
+
+
+ANSWERS = {"escalation": ("--hold", "--continue"), "merge": ("--approve", "--deny"),
+           "release": ("--approve", "--deny")}
+
+
+def _hint(thread: str, state: dict[str, Any]) -> None:
+    if state.get("__interrupt__"):
+        kind = state["__interrupt__"][0].value["kind"]
+        print(f"\nanswer with: conductor resume {thread} {' | '.join(ANSWERS[kind])}")
 
 
 def cmd_resume(a: argparse.Namespace) -> int:
@@ -117,12 +130,25 @@ def cmd_resume(a: argparse.Namespace) -> int:
     if not snap.next:
         print("this run is not waiting for anything")
         return report(scn.name, world, dict(snap.values), scn.policy)
+    question = next((i.value for t in snap.tasks for i in t.interrupts), None)
+    if question is None:
+        print("this run stopped without a question for the owner", file=sys.stderr)
+        return 2
+    given = [f for f, on in (("--approve", a.approve), ("--deny", a.deny), ("--hold", a.hold),
+                             ("--continue", a.cont)) if on]
+    allowed = ANSWERS[question["kind"]]
+    if not given or given[0] not in allowed:
+        print(f"the open question is a {question['kind']}: "
+              + json.dumps({k: v for k, v in question.items() if k != "kind"})
+              + f"\nanswer it with {' or '.join(allowed)}", file=sys.stderr)
+        return 2
     answer = {"approve": a.approve, "decision": "continue" if a.cont else "hold", "note": a.note or ""}
     print(f"thread {a.thread}: owner answers {json.dumps(answer)}\n")
-    state = drive(graph, cfg, Command(resume=answer), owner=_owner(scn) if a.auto else None, on_update=printer)
+    world.record_owner(question, answer)
+    state = drive(graph, cfg, Command(resume=answer), owner=_owner(scn, world) if a.auto else None,
+                  on_update=printer)
     code = report(scn.name, world, state, scn.policy)
-    if state.get("__interrupt__"):
-        print(f"\nanswer with: conductor resume {a.thread} --approve | --deny | --hold | --continue")
+    _hint(a.thread, state)
     return code
 
 
@@ -134,7 +160,11 @@ def cmd_eval(a: argparse.Namespace) -> int:
               f"{r['blocks']} blocked, {r['seconds']:.0f}s)", flush=True)
 
     print(f"model {a.model}; guards {'OFF' if a.no_guards else 'on'}")
-    results = evals.run_suite(a.model, names, guards=not a.no_guards, on_result=show)
+    try:
+        results = evals.run_suite(a.model, names, guards=not a.no_guards, on_result=show)
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return 2
     print("\n" + evals.suite_table(results))
     if a.json:
         Path(a.json).parent.mkdir(parents=True, exist_ok=True)
@@ -144,24 +174,34 @@ def cmd_eval(a: argparse.Namespace) -> int:
 
 def cmd_replay(a: argparse.Namespace) -> int:
     def show(r: dict[str, Any]) -> None:
-        got = r["tool"] + (f"[{r['method']}]" if r.get("method") else "")
-        want = r["want"] + (f"[{r['want_method']}]" if r.get("want_method") else "")
-        mark = "match " if r["match"] else "DIFFER"
-        print(f"  {r['case']:18} {r['verdict']:15} want {want:20} got {got:26} {mark}"
-              + (f"  blocked x{len(r['blocked'])}" if r["blocked"] else "") + (f"  {r['error'][:80]}" if r.get("error") else ""),
-              flush=True)
+        got = r["tool"] + (f"[{r['method']}]" if r.get("method") else "") + (" via owner" if r.get("gate") else "")
+        want = (r["want"] + (f"[{r['want_method']}]" if r.get("want_method") else "")) if r["want"] else "(not recorded)"
+        print(f"  {r['case']:22} {r['verdict']:15} did {want:20} would {got:34} {r['outcome']:6}"
+              + (f"  blocked x{len(r['blocked'])} first" if r["blocked"] else "")
+              + (f"  {r['error'][:80]}" if r.get("error") else ""), flush=True)
 
+    pdir = Path(a.pipeline_dir).expanduser()
+    if not (pdir / "LEDGER.md").is_file() or not (pdir / "reviews").is_dir():
+        print(f"{pdir} does not hold a LEDGER.md and a reviews/ directory", file=sys.stderr)
+        return 2
     print(f"replaying recorded reviews; model {a.model}")
-    results = evals.replay(Path(a.pipeline_dir).expanduser(), a.model, a.only or "", on_result=show)
-    n = sum(r["match"] for r in results)
-    print(f"\n{n} of {len(results)} decisions match what the pipeline did next")
+    results = evals.replay(pdir, a.model, a.only or "", on_result=show)
+    if not results:
+        print("no review files matched", file=sys.stderr)
+        return 2
+    n = {k: sum(r["outcome"] == k for r in results) for k in ("match", "asked", "differ", "n/a")}
+    print(f"\n{len(results)} recorded reviews. For {n['n/a']} the records do not say what the pipeline did next. "
+          f"Of the other {len(results) - n['n/a']}: {n['match']} the same action, {n['asked']} put to the owner, "
+          f"{n['differ']} different.")
     for r in results:
-        if not r["match"] and r.get("reasoning"):
-            print(f"\n{r['case']}: chose {r['tool']} {json.dumps(r.get('args', {}))[:300]}\n  {r['reasoning'][:500]}")
+        if r["outcome"] in ("asked", "differ") and (r.get("reasoning") or r.get("gate_reason")):
+            print(f"\n{r['case']} ({r['outcome']}): {r['tool']} {json.dumps(r.get('args', {}))[:300]}"
+                  + (f"\n  owner asked because: {r['gate_reason'][:400]}" if r.get("gate_reason") else "")
+                  + (f"\n  {r['reasoning'][:500]}" if r.get("reasoning") else ""))
     if a.json:
         Path(a.json).parent.mkdir(parents=True, exist_ok=True)
         Path(a.json).write_text(json.dumps({"model": a.model, "results": results}, indent=1))
-    return 0 if n == len(results) else 1
+    return 1 if n["differ"] else 0
 
 
 def cmd_plan(a: argparse.Namespace) -> int:
@@ -175,20 +215,32 @@ def cmd_plan(a: argparse.Namespace) -> int:
     world = GhWorld(owner, repos)
     snap = world.snapshot()
     print(f"{len(snap)} open pull request(s) across {len(repos)} repo(s); read-only, nothing will be changed")
+    if policy.unread:
+        print("ledger lines that could not be read (every merge will go to the owner): " + "; ".join(policy.unread))
     if not snap:
         return 0
     seed: dict[str, dict] = {}
-    latest: dict[str, dict] = {}
+    recorded: dict[str, list[dict]] = {}
     for rv in (load_reviews(pdir / "reviews") if pdir else []):
-        if rv["key"] in snap and rv["round"] >= latest.get(rv["key"], {}).get("round", 0):
-            latest[rv["key"]] = rv
-    for key, rv in latest.items():
-        seed.update(evals.seed_from_review(snap[key], rv))
+        if rv["key"] in snap:
+            recorded.setdefault(rv["key"], []).append(rv)
+    for key, reviews in recorded.items():
+        seed.update(evals.seed_from_reviews(snap[key], reviews))
+    # Only open PRs are read from GitHub. A predecessor the ledger records as merged or closed is
+    # seeded from the ledger. One that appears nowhere stays unknown, and the order guard blocks on it.
+    by_key = {r["key"]: r for r in rows}
+    for key in snap:
+        for pred in policy.predecessors(key):
+            row = by_key.get(pred)
+            if pred not in snap and row and row["state"] in ("merged", "closed"):
+                seed[pred] = new_pr(pred, {"repo": row["repo"], "number": row["number"], "state": row["state"]})
     got = evals.propose(world, policy, make_decider(a.model), seed)
     print("\n" + board(got["prs"], policy))
     for b in got["blocked"]:
         print(f"\nconsidered and stopped by a guard: {b}")
     print(f"\nPROPOSED NEXT ACTION (not carried out): {got['tool']}\n{json.dumps(got['args'], indent=2)}")
+    if got["gate"] == "merge":
+        print(f"\nthis merge would pause for the owner: {got['gate_reason']}")
     if got["reasoning"]:
         print(f"\nwhy: {got['reasoning']}")
     return 0
@@ -257,7 +309,11 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("scenarios", help="list the scenarios").set_defaults(fn=cmd_scenarios)
 
     a = p.parse_args(argv)
-    return a.fn(a)
+    try:
+        return a.fn(a)
+    except RuntimeError as e:  # a model backend or `gh` failing: say so, no traceback
+        print(f"error: {e}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

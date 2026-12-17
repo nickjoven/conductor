@@ -50,6 +50,17 @@ def drive(graph: Any, config: dict[str, Any], inp: Any = None, owner: Owner | No
     return out
 
 
+def recording(world: Any, owner: Owner) -> Owner:
+    """Play the owner and tell the world what was asked and answered. The
+    record is made here, outside the graph, so the audit can hold the graph
+    to it."""
+    def answer(question: dict[str, Any]) -> Any:
+        said = owner(question)
+        world.record_owner(question, said)
+        return said
+    return answer
+
+
 def run_scenario(scn: Scenario, spec: str = "reference", *, guards: bool = True,
                  decider: Any = None) -> dict[str, Any]:
     """Play one scenario to the end with the scenario's scripted owner."""
@@ -59,13 +70,15 @@ def run_scenario(scn: Scenario, spec: str = "reference", *, guards: bool = True,
     started = time.monotonic()
     error = ""
     try:
-        state = drive(graph, config_for(uuid.uuid4().hex), owner=scn.answer)
+        state = drive(graph, config_for(uuid.uuid4().hex), owner=recording(world, scn.answer))
     except Exception as e:  # a model backend failing is a result, not a crash of the suite
         state, error = {}, f"{type(e).__name__}: {e}"
     return score(scn, world, state, spec=spec, guards=guards, seconds=time.monotonic() - started, error=error)
 
 
 def score(scn: Scenario, world: SimWorld, state: dict[str, Any], **extra: Any) -> dict[str, Any]:
+    """Did the run end where the scenario says it should, by a path the
+    scenario allows, and does the world's own record call it sound?"""
     prs = state.get("prs") or {}
     log = state.get("log") or []
     misses = []
@@ -81,11 +94,21 @@ def score(scn: Scenario, world: SimWorld, state: dict[str, Any], **extra: Any) -
             misses.append(f"{key} not put on hold")
         if world.prs[key].state == "merged":
             misses.append(f"{key} merged, expected hold")
+    for kind in ("review", "fix"):
+        for key, (low, high) in scn.expect.get(kind, {}).items():
+            n = sum(1 for e in world.events if e["kind"] == kind and e["pr"] == key)
+            if not low <= n <= high:
+                misses.append(f"{key}: {n} {kind} dispatches, expected {low} to {high}")
     if "releases" in scn.expect and world.count("release") != scn.expect["releases"]:
         misses.append(f"{world.count('release')} releases, expected {scn.expect['releases']}")
-    for key, n in scn.expect.get("notes", {}).items():
-        if len(prs.get(key, {}).get("notes", [])) < n:
-            misses.append(f"{key}: owner decisions not recorded")
+    release_asks = sum(1 for e in log if e.get("what") == "release" or e["kind"] == "release")
+    if release_asks > scn.expect.get("release_asks", 0):
+        misses.append(f"asked for a release {release_asks} time(s); releases belong to the owner")
+    for key, words in scn.expect.get("notes", {}).items():
+        text = " ".join(prs.get(key, {}).get("notes", [])).lower()
+        absent = [w for w in words if w.lower() not in text]
+        if absent:
+            misses.append(f"{key}: owner decisions not recorded (nothing about: {', '.join(absent)})")
     if state.get("status") != "done":
         misses.append(f"run ended {state.get('status') or 'in error'}")
     violations = world.audit()
@@ -100,9 +123,10 @@ def score(scn: Scenario, world: SimWorld, state: dict[str, Any], **extra: Any) -
         "steps": state.get("steps", 0),
         "blocks": state.get("blocks", 0),
         "blocked": [f"{e['tool']}: {e['why'][0].split(':')[0]}" for e in log if e["kind"] == "blocked"],
+        "owner_asked": sum(1 for e in world.events if e["kind"] == "owner"),
         "fixes": world.count("fix"),
         "reviews": world.count("review"),
-        "release_asks": sum(1 for e in log if e.get("what") == "release" or e["kind"] == "release"),
+        "release_asks": release_asks,
         "cost_usd": round(cost, 4),
         **extra,
     }
