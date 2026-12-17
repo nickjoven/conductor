@@ -20,7 +20,7 @@ from .graph import board, build_graph
 from .ledger import load_reviews, parse_ledger
 from .llm import make_decider
 from .models import Policy, new_pr
-from .run import config_for, drive, recording, score
+from .run import CONTINUE, config_for, drive, recording, score
 from .scenarios import BY_NAME, SCENARIOS
 from .world import GhWorld, SimWorld
 
@@ -89,6 +89,11 @@ def cmd_sim(a: argparse.Namespace) -> int:
         print(f"thread {thread} already holds a run; answer it with `conductor resume {thread}` "
               "or pick another --thread", file=sys.stderr)
         return 2
+    try:
+        make_decider(a.model)  # a bad --model must not leave a thread behind
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return 2
     (sd / "threads" / f"{thread}.json").write_text(json.dumps(meta))
     scn, world, graph = _open(sd, thread, meta)
     world.save()
@@ -131,9 +136,12 @@ def cmd_resume(a: argparse.Namespace) -> int:
         print("this run is not waiting for anything")
         return report(scn.name, world, dict(snap.values), scn.policy)
     question = next((i.value for t in snap.tasks for i in t.interrupts), None)
-    if question is None:
-        print("this run stopped without a question for the owner", file=sys.stderr)
-        return 2
+    if question is None:  # the process died mid-run, for example on a model timeout
+        print(f"thread {a.thread}: no open question, continuing the run from its last checkpoint\n")
+        state = drive(graph, cfg, CONTINUE, owner=_owner(scn, world) if a.auto else None, on_update=printer)
+        code = report(scn.name, world, state, scn.policy)
+        _hint(a.thread, state)
+        return code
     given = [f for f, on in (("--approve", a.approve), ("--deny", a.deny), ("--hold", a.hold),
                              ("--continue", a.cont)) if on]
     allowed = ANSWERS[question["kind"]]
@@ -201,6 +209,9 @@ def cmd_replay(a: argparse.Namespace) -> int:
     if a.json:
         Path(a.json).parent.mkdir(parents=True, exist_ok=True)
         Path(a.json).write_text(json.dumps({"model": a.model, "results": results}, indent=1))
+    if n["n/a"] == len(results):
+        print("nothing could be scored", file=sys.stderr)
+        return 2
     return 1 if n["differ"] else 0
 
 

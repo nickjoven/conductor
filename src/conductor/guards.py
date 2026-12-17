@@ -10,15 +10,17 @@ Two outcomes besides "go ahead":
   depends on that the records do not show at all (no head on the approval,
   an unknown check state, a predecessor nobody can see).
 - `ask_owner` sends a merge to the owner when it rests on something code
-  cannot settle: prose conditions, a method the convention does not cover,
-  a ledger line that could not be read.
+  cannot settle: anything the review says about method or conditions beyond
+  the one plain form, a method the convention does not cover, a ledger line
+  that could not be read.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from .models import METHODS, TERMINAL, Policy, cap_for, fixer_ids, latest_review, reviewed_head, rounds_used, same_sha
+from .models import (METHODS, TERMINAL, Policy, cap_for, fixer_ids, latest_review, reviewed_head, rounds_used,
+                     same_sha, was_declined)
 
 ARGS = {
     "dispatch_fixer": ("pr", "instructions"),
@@ -94,10 +96,9 @@ def _merge(pr: dict, args: dict, prs: dict[str, dict], policy: Policy) -> list[s
                    f"but the head is now {pr['head'][:7]}; the new commits are unreviewed")
     if review["reviewer"] in fixer_ids(pr):
         why.append("not-independent: the approving reviewer also fixed this PR")
-    no = pr.get("declined")
-    if no and no["method"] == args["method"] and same_sha(no["head"], pr["head"]):
-        why.append(f"owner-declined: the owner declined to merge this head by {no['method']}. "
-                   "Escalate, or leave it.")
+    if was_declined(pr, args["method"]):
+        why.append(f"owner-declined: the owner declined to merge this head by {args['method']}. "
+                   "Propose something else, or escalate.")
     if pr["ci"] == "failing":
         why.append("ci-failing: checks are failing on the head")
     elif pr["ci"] == "pending":
@@ -114,8 +115,6 @@ def _merge(pr: dict, args: dict, prs: dict[str, dict], policy: Policy) -> list[s
         want = review.get("required_method")
         if want and args["method"] != want:
             why.append(f"method: the approving review requires {want}, not {args['method']}")
-        elif args["method"] in (review.get("forbidden_methods") or []):
-            why.append(f"method: the approving review rules out {args['method']}")
         if review.get("conditions") and not (args.get("conditions_addressed") or "").strip():
             why.append(f"conditions: the approval is conditional ({review['conditions']!r}); "
                        "state in conditions_addressed how each condition is met")
@@ -178,16 +177,18 @@ def ask_owner(name: str, args: dict[str, Any], prs: dict[str, dict], policy: Pol
         why.append("the ledger has policy lines that could not be read (" + "; ".join(policy.unread) + ")")
     conv = policy.convention(pr["repo"])
     if review.get("required_method") != method:
-        others = sorted(set(review.get("hinted_methods") or []) - {method})
         if not conv:
             why.append(f"no merge convention is recorded for {pr['repo']} and the verdict line requires no method")
         elif method != conv:
             why.append(f"{method} departs from the {pr['repo']} convention ({conv}) and the verdict line "
                        "does not require it")
-        elif others:
-            why.append(f"the review mentions {', '.join(others)} in a way that could not be read as a requirement")
+    if review.get("method_doubt"):
+        why.append(f"{review['method_doubt']}, which code does not interpret")
     if review.get("conditions_extra"):
         why.append(f"the approval carries a condition code cannot check: {review['conditions_extra']!r}")
+    if review.get("body_conditions"):
+        why.append("the review has lines that read like a condition: "
+                   + " | ".join(repr(c) for c in review["body_conditions"]))
     if review.get("verdict") == "APPROVE" and review.get("blocking"):
-        why.append(f"the approving review still lists {len(review['blocking'])} blocking item(s)")
+        why.append(f"the approving review's blocking section is not plainly empty ({review['blocking'][0]!r})")
     return "; ".join(why)

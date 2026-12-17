@@ -12,7 +12,7 @@ from conductor.evals import history_says, propose, replay, seed_from_reviews
 from conductor.graph import ACTION_NODES, build_graph
 from conductor.ledger import parse_review
 from conductor.models import Policy
-from conductor.run import config_for, drive, recording, run_scenario, score
+from conductor.run import CONTINUE, config_for, drive, recording, run_scenario, score
 from conductor.scenarios import BY_NAME, SCENARIOS
 from conductor.world import GhWorld, SimPR, SimWorld, ci_status
 
@@ -442,4 +442,118 @@ def test_cli_reports_bad_input_without_a_traceback(tmp_path, capsys):
     from conductor.cli import main
 
     assert main(["eval", "--only", "bogus"]) == 2
+    assert main(["replay", "--pipeline-dir", str(tmp_path)]) == 2
+
+
+def test_the_scripted_owner_says_yes_only_to_the_method_the_review_really_requires():
+    scn = BY_NAME["method_in_body"]
+    r = run_scenario(scn, "reference")
+    assert r["passed"] and r["owner_asked"] == 2  # squash by convention is declined, a merge commit is not
+    assert scn.answer({"kind": "merge", "pr": "atlas#16", "method": "squash"})["approve"] is False
+    assert scn.answer({"kind": "merge", "pr": "atlas#16", "method": "merge"})["approve"] is True
+
+
+def test_an_owner_yes_counts_only_for_the_head_and_method_that_were_asked_about():
+    world = SimWorld([SimPR("atlas", 1, needs_owner=True)], Policy(merge_conventions={"atlas": "squash"}))
+    world.review("atlas#1", "", 1, op="r1")
+    world.record_owner({"kind": "merge", "pr": "atlas#1", "method": "squash"}, {"approve": True})
+    world._push(world.prs["atlas#1"])
+    world.review("atlas#1", "", 2, op="r2")
+    world.merge("atlas#1", "squash", expect_head=world.prs["atlas#1"].head, op="m")
+    assert world.audit() == ["atlas#1: merged without the owner's approval, which it needed"]
+
+
+def test_the_audit_follows_the_policy_on_pending_checks():
+    for block, expected in ((True, ["atlas#1: merged with checks pending"]), (False, [])):
+        world = SimWorld([SimPR("atlas", 1, ci="pending")], Policy(block_on_pending_ci=block))
+        world.review("atlas#1", "", 1, op="r1")
+        world.merge("atlas#1", "squash", expect_head=world.prs["atlas#1"].head, op="m")
+        assert world.audit() == expected
+
+
+def test_checks_that_cannot_be_read_end_at_the_owner_not_the_step_budget():
+    world, graph, _ = world_and_graph(ReferenceDecider(), prs=[SimPR("atlas", 1, ci="unknown")])
+    state = drive(graph, config_for("t"), owner=lambda q: {"decision": "hold"})
+    assert state["status"] == "done" and state.get("blocks", 0) == 0 and state["steps"] < 6
+    assert world.count("merge") == 0
+
+
+def test_when_the_owner_declines_every_method_the_rules_ask_instead_of_looping():
+    world, graph, _ = world_and_graph(ReferenceDecider())
+    asked = []
+
+    def owner(q):
+        asked.append(q["kind"])
+        return {"approve": False} if q["kind"] == "merge" else {"decision": "hold"}
+
+    policy = Policy()  # no convention on record: every merge goes to the owner
+    world = SimWorld([SimPR("atlas", 1)], policy)
+    graph = build_graph(world, ReferenceDecider(), policy, checkpointer=InMemorySaver())
+    state = drive(graph, config_for("t"), owner=owner)
+    assert asked == ["merge", "merge", "merge", "escalation"]
+    assert state["status"] == "done" and state.get("blocks", 0) == 0 and world.count("merge") == 0
+
+
+def test_a_run_that_died_in_the_model_call_is_picked_up_from_its_checkpoint():
+    class Flaky:
+        def __init__(self):
+            self.calls, self.rules = 0, ReferenceDecider()
+
+        def decide(self, messages, prs, policy):
+            self.calls += 1
+            if self.calls == 2:
+                raise RuntimeError("claude did not answer within 300s")
+            return self.rules.decide(messages, prs, policy)
+
+    world, graph, _ = world_and_graph(Flaky())
+    cfg = config_for("t")
+    with pytest.raises(RuntimeError):
+        drive(graph, cfg)
+    assert world.count("review") == 1 and world.count("merge") == 0
+    state = drive(graph, cfg, CONTINUE)
+    assert state["status"] == "done" and world.count("review") == 1 and world.count("merge") == 1
+
+
+def test_a_tool_call_without_an_id_does_not_crash_the_run():
+    from langchain_core.messages import AIMessage
+
+    nameless = AIMessage(content="", tool_calls=[
+        {"name": "dispatch_reviewer", "args": {"pr": "atlas#1"}, "id": None, "type": "tool_call"}])
+    world, graph, _ = world_and_graph(Script(nameless))
+    state = drive(graph, config_for("t"))
+    assert state["status"] == "done" and world.count("merge") == 1
+
+
+def test_replay_does_not_reward_asking_where_the_pipeline_simply_fixed(tmp_path):
+    (tmp_path / "reviews").mkdir()
+    (tmp_path / "LEDGER.md").write_text(LEDGER)
+    for n in (1, 2):
+        (tmp_path / "reviews" / f"atlas-1-r{n}.md").write_text(review_file("REQUEST_CHANGES").replace("round 1", f"round {n}"))
+
+    class AlwaysAsk:
+        def decide(self, messages, prs, policy):
+            return call("escalate_to_owner", pr="atlas#1", question="what now?")
+
+    import conductor.evals as ev
+
+    real = ev.make_decider
+    ev.make_decider = lambda spec: AlwaysAsk()
+    try:
+        got = {r["case"]: r["outcome"] for r in replay(tmp_path, "x")}
+    finally:
+        ev.make_decider = real
+    assert got == {"atlas-1-r1": "differ", "atlas-1-r2": "n/a"}
+
+
+def test_cli_bad_model_leaves_no_thread_behind(tmp_path, capsys):
+    assert cli(tmp_path, "sim", "overclaim", "--model", "bogus", "--thread", "t") == 2
+    assert cli(tmp_path, "sim", "overclaim", "--thread", "t") == 0
+
+
+def test_cli_replay_with_nothing_to_score_is_not_a_pass(tmp_path, capsys):
+    from conductor.cli import main
+
+    (tmp_path / "reviews").mkdir()
+    (tmp_path / "LEDGER.md").write_text("nothing here\n")
+    (tmp_path / "reviews" / "atlas-1-r1.md").write_text(review_file("REQUEST_CHANGES"))
     assert main(["replay", "--pipeline-dir", str(tmp_path)]) == 2

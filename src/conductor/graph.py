@@ -189,8 +189,9 @@ def build_graph(world: World, decider: Decider, policy: Policy, *, guards_enable
     def guard(state: State) -> dict[str, Any]:
         ai = state["messages"][-1]
         call = ai.tool_calls[0]
-        pending = {"id": call["id"], "name": call["name"], "args": dict(call["args"])}
-        skipped = [c["id"] for c in ai.tool_calls[1:]]
+        args = call["args"] if isinstance(call["args"], dict) else {}
+        pending = {"id": call["id"] or f"no-id-{state.get('steps', 0)}", "name": call["name"], "args": dict(args)}
+        skipped = [c["id"] for c in ai.tool_calls[1:] if c["id"]]
         why = guards.check(call["name"], pending["args"], state["prs"], policy, enabled=guards_enabled)
         if why:
             return {"pending": pending, "skipped": skipped, "route": "observe", "nudges": 0,
@@ -235,11 +236,13 @@ def build_graph(world: World, decider: Decider, policy: Policy, *, guards_enable
         reason = state["pending"].get("ask_owner") or ""
         if policy.owner_approves_merges or reason:
             answer = interrupt({"kind": "merge", "pr": a["pr"], "method": a["method"],
+                                "head": state["prs"][a["pr"]]["head"],
                                 "conditions_addressed": a.get("conditions_addressed", ""),
                                 "reason": reason or "the owner approves every merge"})
             if not _approved(answer):
                 prs = copy.deepcopy(state["prs"])
-                prs[a["pr"]]["declined"] = {"head": prs[a["pr"]]["head"], "method": a["method"]}
+                prs[a["pr"]]["declined"] = [*(prs[a["pr"]].get("declined") or []),
+                                            {"head": prs[a["pr"]]["head"], "method": a["method"]}]
                 return {"route": "observe", "prs": prs,
                         "result": f"The owner declined the merge of {a['pr']}. {_note(answer)}",
                         "log": [{"kind": "declined", "what": "merge", "pr": a["pr"]}]}

@@ -63,7 +63,7 @@ def new_pr(key: str, snap: dict[str, Any]) -> dict[str, Any]:
         "fixes": [],  # {worker, head_before, head_after, blocked, handback}
         "notes": [],  # non-blocking items left for the owner
         "extra_rounds": 0,  # granted by the owner on escalation
-        "declined": None,  # {head, method} of a merge the owner declined
+        "declined": [],  # {head, method} of each merge the owner declined
         "merged_method": None,
     }
 
@@ -95,6 +95,11 @@ def reviewed_head(review: dict[str, Any]) -> str:
     if review.get("head"):
         return review["head"]
     return review.get("seen_head", "") if review.get("verdict") == "REQUEST_CHANGES" else ""
+
+
+def was_declined(pr: dict[str, Any], method: str) -> bool:
+    """The owner already said no to merging the current head by this method."""
+    return any(d["method"] == method and same_sha(d["head"], pr["head"]) for d in pr.get("declined") or [])
 
 
 def cap_for(pr: dict[str, Any], policy: "Policy") -> int:

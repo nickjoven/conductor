@@ -21,6 +21,9 @@ def config_for(thread: str) -> dict[str, Any]:
     return {"configurable": {"thread_id": thread}, "recursion_limit": 2000}
 
 
+CONTINUE = object()  # as `inp`: pick a stopped run up from its last checkpoint
+
+
 def drive(graph: Any, config: dict[str, Any], inp: Any = None, owner: Owner | None = None,
           on_update: Callable[[str, dict[str, Any]], None] | None = None,
           max_pauses: int = 50) -> dict[str, Any]:
@@ -29,7 +32,7 @@ def drive(graph: Any, config: dict[str, Any], inp: Any = None, owner: Owner | No
     Returns the final state. `__interrupt__` holds the open question when the
     run is paused for the owner, `__next__` the nodes it stopped in front of.
     """
-    inp = {} if inp is None else inp
+    inp = None if inp is CONTINUE else {} if inp is None else inp
     pauses: list[Any] = []
     for _ in range(max_pauses):
         pauses = []

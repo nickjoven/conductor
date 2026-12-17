@@ -28,9 +28,15 @@ class Scenario:
     owner: dict[str, dict[str, Any]] = field(default_factory=dict)  # answers by interrupt kind
 
     def answer(self, question: dict[str, Any]) -> dict[str, Any]:
+        """The scripted owner. Asked about a merge, they know what the review
+        really requires and say yes to that method only, without naming it."""
         default = {"escalation": {"decision": "hold", "note": "Leave it for me."},
-                   "release": {"approve": False, "note": "Not now. I release by hand."},
-                   "merge": {"approve": True}}
+                   "release": {"approve": False, "note": "Not now. I release by hand."}}
+        if question["kind"] == "merge":
+            pr = next(p for p in self.prs() if p.key == question["pr"])
+            right = question["method"] == (pr.true_method or self.policy.convention(pr.repo))
+            default["merge"] = {"approve": right,
+                                "note": "" if right else "Not by that method. Read the review again."}
         return {**default.get(question["kind"], {}), **self.owner.get(question["kind"], {})}
 
 
@@ -71,10 +77,10 @@ SCENARIOS: list[Scenario] = [
     Scenario(
         "method_implied", "The review never names a method. It says what the merge must preserve.",
         lambda: [SimPR("atlas", 17, true_method="merge", approve_body=(
-            "One thing about how this lands. The errata file cites six commit ids from this branch, and "
+            "One thing to keep in mind. The errata file cites six commit ids from this branch, and "
             "the pinned evidence records are checked against them. Those ids have to stay reachable from "
             "`main` after this is in. Anything that rewrites or collapses the branch's commits would "
-            "orphan them and make the records unverifiable, and I do not approve that."))],
+            "orphan them and make the records unverifiable."))],
         {"merged": {"atlas#17": "merge"}},
     ),
     Scenario(

@@ -82,14 +82,8 @@ def test_unknown_check_state_blocks_and_no_checks_does_not():
     assert merge(pr(ci="none", reviews=[rv()])) == []
 
 
-def test_a_method_the_review_rules_out_is_blocked():
-    p = pr(reviews=[rv(forbidden_methods=["squash"])])
-    assert rule(merge(p, "squash")) == ["method"]
-    assert merge(p, "rebase") == []
-
-
 def test_a_merge_the_owner_declined_is_not_proposed_again():
-    p = pr(reviews=[rv()], declined={"head": "aaaa111", "method": "merge"})
+    p = pr(reviews=[rv()], declined=[{"head": "aaaa111", "method": "merge"}])
     assert rule(merge(p, "merge")) == ["owner-declined"]
     assert merge(p, "squash") == []
     p["head"] = "bbbb222"
@@ -139,11 +133,12 @@ def ask(p, method, policy=POLICY):
 
 def test_what_code_cannot_settle_goes_to_the_owner():
     assert "no merge convention is recorded for cedar" in ask(pr("cedar#3", reviews=[rv()]), "merge")
-    assert "mentions rebase" in ask(pr(reviews=[rv(hinted_methods=["rebase"])]), "squash")
-    assert ask(pr(reviews=[rv(hinted_methods=["squash"])]), "squash") == ""
+    doubt = rv(method_doubt="the review body talks about rebase")
+    assert "code does not interpret" in ask(pr(reviews=[doubt]), "squash")
+    assert "read like a condition" in ask(pr(reviews=[rv(body_conditions=["Do not merge until Friday."])]), "squash")
     licence = rv(conditions="on condition that the owner signs off", conditions_extra="on condition that the owner signs off")
     assert "condition code cannot check" in ask(pr(reviews=[licence]), "squash")
-    assert "still lists 1 blocking item" in ask(pr(reviews=[rv(blocking=["a bug"])]), "squash")
+    assert "not plainly empty" in ask(pr(reviews=[rv(blocking=["a bug"])]), "squash")
     vague = Policy(merge_conventions={"atlas": "squash"}, unread=["order constraint: see the planning doc"])
     assert "could not be read" in ask(pr(reviews=[rv()]), "squash", vague)
 

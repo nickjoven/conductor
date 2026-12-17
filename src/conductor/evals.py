@@ -115,8 +115,9 @@ def replay(pipeline_dir: Path, spec: str, only: str = "",
     round, checks passing and its predecessors merged. Each case ends as:
 
       match   the same action, and the same merge method where one is recorded
-      asked   a merge by the recorded method, or a question, put to the owner
-      differ  anything else
+      asked   where the pipeline merged: a merge by the recorded method, or a
+              question, put to the owner first
+      differ  anything else, including a question where the pipeline just fixed
       n/a     the records do not say what happened next, so it is not scored
     """
     policy, rows = parse_ledger((pipeline_dir / "LEDGER.md").read_text())
@@ -148,7 +149,7 @@ def replay(pipeline_dir: Path, spec: str, only: str = "",
             same_method = did is None or method == did
             if want is None:
                 res["outcome"] = "n/a"
-            elif got["gate"] == "escalation" or (got["gate"] == "merge" and want == "merge_pr" and same_method):
+            elif want == "merge_pr" and (got["gate"] == "escalation" or (got["gate"] == "merge" and same_method)):
                 res["outcome"] = "asked"
             elif got["tool"] == want and not got["gate"] and (want != "merge_pr" or same_method):
                 res["outcome"] = "match"

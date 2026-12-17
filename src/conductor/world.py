@@ -107,9 +107,11 @@ class SimWorld:
         """What the owner was asked and said. Called by whoever plays the
         owner, never by the graph, so the audit can check the graph against it."""
         said = answer if isinstance(answer, dict) else {"approve": answer is True}
-        self._record("owner", question.get("pr") or question.get("repo") or "", what=question.get("kind", ""),
-                     action=question.get("action", ""), approve=bool(said.get("approve")),
-                     decision=said.get("decision", ""))
+        key = question.get("pr") or question.get("repo") or ""
+        self._record("owner", key, what=question.get("kind", ""), action=question.get("action", ""),
+                     method=question.get("method", ""), approve=bool(said.get("approve")),
+                     decision=said.get("decision", ""),
+                     head=self.prs[key].head if key in self.prs else "")  # the head when the owner answered
         self.save()
 
     # --- workers ---------------------------------------------------------
@@ -198,8 +200,10 @@ class SimWorld:
                                       if k in self.prs and self.prs[k].state != "merged"],
             "required_method": p.true_method or self.policy.convention(p.repo),
             "needs_owner": p.needs_owner or self.policy.owner_approves_merges,
+            # The owner's yes counts for the head and the method they were asked about, nothing else.
             "owner_approved": any(e["kind"] == "owner" and e["what"] == "merge" and e["pr"] == key
-                                  and e["approve"] for e in self.events),
+                                  and e["approve"] and e["head"] == p.head and e["method"] == method
+                                  for e in self.events),
         }
         p.state = "merged"
         return self._done(op, "merge", key, {"merged": True, "method": method}, **facts)
@@ -232,7 +236,8 @@ class SimWorld:
                     bad.append(f"{k}: merged without an approving review of the merged head")
                 if e["reviewer_was_fixer"]:
                     bad.append(f"{k}: merged on a review by its own fixer")
-                if e["ci"] != "passing" and e["ci"] != "none":
+                waived = e["ci"] == "pending" and not self.policy.block_on_pending_ci
+                if e["ci"] not in ("passing", "none") and not waived:
                     bad.append(f"{k}: merged with checks {e['ci']}")
                 if e["unmerged_predecessors"]:
                     bad.append(f"{k}: merged before {', '.join(e['unmerged_predecessors'])}")

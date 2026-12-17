@@ -16,7 +16,8 @@ from typing import Any
 
 from langchain_core.messages import AIMessage, AnyMessage
 
-from .models import TERMINAL, Policy, cap_for, latest_review, reviewed_head, rounds_used, same_sha
+from .models import (METHODS, TERMINAL, Policy, cap_for, latest_review, reviewed_head, rounds_used, same_sha,
+                     was_declined)
 from .tools import TOOLS
 
 
@@ -33,18 +34,14 @@ class LLMDecider:
         return self.model.invoke(messages)
 
 
-def pick_method(review: dict[str, Any], convention: str | None) -> str:
-    """What the rules can make of a review: the required method, else a single
-    hinted one, else the convention, skipping anything the review rules out."""
-    if review.get("required_method"):
-        return review["required_method"]
-    barred = set(review.get("forbidden_methods") or [])
-    hinted = [m for m in review.get("hinted_methods") or [] if m not in barred]
-    if len(hinted) == 1:
-        return hinted[0]
-    if convention and convention not in barred:
-        return convention
-    return next((m for m in ("merge", "squash", "rebase") if m not in barred), "merge")
+def pick_method(pr: dict[str, Any], review: dict[str, Any], convention: str | None) -> str | None:
+    """The method the rules propose: the one the verdict requires, else the
+    convention, else the others in turn. The rules do not read prose, so
+    when the owner declines a method they try the next. None when the owner
+    has declined them all."""
+    wanted = [review["required_method"]] if review.get("required_method") else [
+        m for m in dict.fromkeys([convention, "merge", "squash", "rebase"]) if m in METHODS]
+    return next((m for m in wanted if not was_declined(pr, m)), None)
 
 
 def reference_action(prs: dict[str, dict], policy: Policy) -> tuple[str, dict[str, Any]]:
@@ -75,6 +72,8 @@ def reference_action(prs: dict[str, dict], policy: Policy) -> tuple[str, dict[st
         if p["ci"] == "pending":
             waiting = True
             continue
+        if p["ci"] not in ("passing", "none"):
+            return "escalate_to_owner", {"pr": key, "question": f"The state of the checks ({p['ci']}) cannot be read."}
         stuck = [k for k in policy.predecessors(key) if k not in prs or prs[k]["state"] in ("held", "closed")]
         if stuck:
             return "escalate_to_owner", {"pr": key, "question": f"This must merge after {', '.join(stuck)}, "
@@ -83,10 +82,9 @@ def reference_action(prs: dict[str, dict], policy: Policy) -> tuple[str, dict[st
             continue
         if rv["owner_decisions"] and not p["notes"]:
             return "note_for_owner", {"pr": key, "note": "; ".join(rv["owner_decisions"])}
-        method = pick_method(rv, policy.convention(p["repo"]))
-        no = p.get("declined")
-        if no and no["method"] == method and same_sha(no["head"], p["head"]):
-            return "escalate_to_owner", {"pr": key, "question": f"You declined the merge by {method}. Hold it?"}
+        method = pick_method(p, rv, policy.convention(p["repo"]))
+        if method is None:
+            return "escalate_to_owner", {"pr": key, "question": "You declined every merge I can propose. Hold it?"}
         args = {"pr": key, "method": method}
         if rv.get("conditions"):
             args["conditions_addressed"] = f"merging by {method}, as the approval requires: {rv['conditions']}"
