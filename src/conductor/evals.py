@@ -18,7 +18,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from .graph import build_graph
 from .ledger import load_reviews, parse_ledger
 from .llm import make_decider
-from .models import Policy, new_pr
+from .models import Policy, new_pr, pr_key
 from .run import config_for, drive, run_scenario
 from .scenarios import BY_NAME, SCENARIOS
 from .world import SimPR, SimWorld
@@ -84,7 +84,7 @@ def seed_from_reviews(snap: dict[str, Any], reviews: list[dict[str, Any]]) -> di
     """A PR record carrying its recorded reviews, oldest first, so the round
     count is the real one. Fixer sessions are not in the records, so the
     record has no fixes and the independence guard has nothing to check."""
-    key = f"{snap['repo']}#{snap['number']}"
+    key = pr_key(snap["repo"], snap["number"])
     recs = [{k: v for k, v in r.items() if k not in ("path", "key", "repo", "number")}
             for r in sorted(reviews, key=lambda r: r["round"])]
     return {key: {**new_pr(key, snap), "reviews": recs}}

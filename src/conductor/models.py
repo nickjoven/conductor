@@ -23,8 +23,8 @@ class Policy:
     owner_approves_merges: bool = False
     block_on_pending_ci: bool = True
     max_steps: int = 40
-    # Policy-looking lines in a ledger that could not be read. While any are
-    # present, no merge runs without the owner.
+    # Why code cannot vouch for the policy it read from a ledger. While any
+    # reason is present, no merge runs without the owner.
     unread: list[str] = field(default_factory=list)
 
     def predecessors(self, key: str) -> list[str]:
@@ -47,7 +47,9 @@ class Policy:
 
 
 def pr_key(repo: str, number: int) -> str:
-    return f"{repo}#{number}"
+    """The one name a pull request goes by everywhere. Repo names do not
+    differ by case, so the key is lowercase whoever wrote the name."""
+    return f"{repo.lower()}#{number}"
 
 
 def new_pr(key: str, snap: dict[str, Any]) -> dict[str, Any]:

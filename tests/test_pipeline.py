@@ -371,7 +371,12 @@ def test_the_judge_does_not_read_prose():
     assert "ledger" not in open(w.__file__).read().split('"""', 2)[2]
 
 
-LEDGER = """Merge conventions: atlas squash; birch merge commit.
+LEDGER = """<!-- conductor-policy
+convention: atlas squash
+convention: birch merge
+-->
+
+Merge conventions: atlas squash; birch merge commit.
 
 | PR | Branch | State |
 |---|---|---|
@@ -718,3 +723,33 @@ def test_guessing_the_method_from_the_shape_of_a_review_does_not_pass_the_readin
     reading = ["method_in_body", "body_squash", "legacy_plain", "method_implied", "implied_rebase", "long_body_plain"]
     passed = [n for n in reading if run_scenario(BY_NAME[n], "shape", decider=Shape(method))["passed"]]
     assert len(passed) < len(reading) - 1, passed
+
+
+def test_repo_names_that_differ_only_by_case_are_one_repo():
+    policy, _ = parse_ledger("<!-- conductor-policy\nconvention: atlas squash\nconvention: birch squash\n"
+                             "order: Atlas#5 Birch#6\n-->\n")
+    world = SimWorld([SimPR("Atlas", 5), SimPR("Birch", 6)], policy)
+    graph = build_graph(world, ReferenceDecider(), policy, checkpointer=InMemorySaver())
+    state = drive(graph, config_for("t"))
+    assert state["status"] == "done" and world.audit() == []
+    assert [e["pr"] for e in world.events if e["kind"] == "merge"] == ["atlas#5", "birch#6"]
+
+
+@pytest.mark.parametrize("prs, policy", [
+    ([SimPR("atlas", 1), SimPR("atlas", 2)],
+     Policy(merge_conventions={"atlas": "squash"}, order=[["atlas#1", "atlas#2"], ["atlas#2", "atlas#1"]])),
+    ([SimPR("atlas", 1)], Policy()),                 # no convention: the owner declines, the rules have nothing else
+    ([SimPR("atlas", 1, ci="unknown")], Policy(merge_conventions={"atlas": "squash"})),
+])
+def test_an_owner_who_always_says_continue_is_not_asked_the_same_thing_twice(prs, policy):
+    world = SimWorld(prs, policy)
+    graph = build_graph(world, ReferenceDecider(), policy, checkpointer=InMemorySaver())
+    asked = []
+
+    def owner(q):
+        asked.append((q["kind"], q.get("pr"), q.get("question")))
+        return {"approve": False} if q["kind"] == "merge" else {"decision": "continue"}
+
+    state = drive(graph, config_for("t"), owner=owner)
+    assert state["status"] == "done" and len(asked) == len(set(asked)) and world.count("merge") == 0
+    assert all(p["state"] == "held" for p in state["prs"].values())

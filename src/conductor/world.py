@@ -24,7 +24,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from .models import Policy
+from .models import Policy, pr_key
 
 
 class World(Protocol):
@@ -71,7 +71,7 @@ class SimPR:
 
     @property
     def key(self) -> str:
-        return f"{self.repo}#{self.number}"
+        return pr_key(self.repo, self.number)
 
 
 class SimWorld:
@@ -335,7 +335,7 @@ class GhWorld:
             raw = self.runner(["pr", "list", "--repo", f"{self.owner}/{repo}", "--state", "open",
                                "--json", "number,headRefName,headRefOid,statusCheckRollup,title"])
             for pr in json.loads(raw or "[]"):
-                out[f"{repo}#{pr['number']}"] = {
+                out[pr_key(repo, pr["number"])] = {
                     "repo": repo, "number": pr["number"], "branch": pr["headRefName"], "state": "open",
                     "head": pr["headRefOid"], "ci": ci_status(pr.get("statusCheckRollup") or []),
                     "note": pr.get("title", ""),

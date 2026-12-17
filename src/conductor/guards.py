@@ -178,7 +178,7 @@ def ask_owner(name: str, args: dict[str, Any], prs: dict[str, dict], policy: Pol
     method = args["method"]
     why = []
     if policy.unread:
-        why.append("the ledger has policy lines that could not be read (" + "; ".join(policy.unread) + ")")
+        why.append("the ledger's merge policy could not be read in full (" + "; ".join(policy.unread) + ")")
     conv = policy.convention(pr["repo"])
     if not review.get("trailer"):
         why.append("the approving review has no machine-readable trailer, so code cannot tell which merge "

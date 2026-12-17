@@ -77,7 +77,8 @@ something code cannot settle:
 - the trailer states a condition, or the first line says anything after the verdict,
 - the repo has no recorded merge convention and the trailer requires no method,
 - the method departs from the convention and the trailer does not require it,
-- the ledger has a policy-looking line that could not be read.
+- the ledger's policy could not be read in full: it has no policy block, or
+  a malformed one, or one of its older policy lines could not be read.
 
 A release request always pauses for the owner.
 
@@ -112,9 +113,11 @@ The rules that follow from it:
   first line or with the head line, makes the review unreadable. Nothing
   merges on it, and no second reviewer is sent to the same commits: it goes
   to the owner.
-- Whatever the first line says after the verdict (`APPROVE, on condition
-  that ...`) is not interpreted. It is kept as a condition, and a conditional
-  approval always pauses for the owner.
+- Words on the first line after the verdict are not interpreted. Set off by
+  punctuation or a word like `with` or `provided` (`APPROVE, on condition
+  that ...`), they are kept as a condition, and a conditional approval always
+  pauses for the owner. Run straight on (`APPROVE NOT GIVEN`), they make the
+  review unreadable.
 - An approval with no trailer, which is every review written before this
   contract, still approves its head. Code cannot tell which method it requires
   or whether it is conditional, so the merge always pauses for the owner.
@@ -127,18 +130,30 @@ review's body requires something its trailer does not say, code cannot see
 that and only the model can. The `method_implied` scenario is that case, and
 rules fail it on purpose.
 
-The ledger is read the same way. Two line forms are understood (`Merge
-conventions: ...` and `Order constraint: ...`). Any other line that looks like
-merge policy is kept as unread, and while one exists every merge pauses. A
-line looks like policy when its label (the text before its first colon, a
-heading, a table cell) names order, a constraint, a convention or a merge
-method, or when an ordering word sits between two pull-request references.
+The ledger went the same way, one review later: a rule that guessed which
+ledger lines "look like policy" let labelled order lines slip past it. So the
+ledger's policy also comes from one block:
+
+```
+<!-- conductor-policy
+convention: atlas squash
+convention: birch merge
+order: cedar#39 elm#2 atlas#1
+-->
+```
+
+- A ledger with no such block, or a malformed one, has policy code cannot
+  vouch for, and every merge pauses for the owner. The two line forms older
+  ledgers use (`Merge conventions: ...`, `Order constraint: ...`) are still
+  read and enforced, so the conductor knows what to propose.
+- With a block, those two line forms must agree with it where they appear.
+- No other line of the ledger is interpreted by code.
 
 ## Try it
 
 ```sh
 uv sync
-uv run pytest                                   # 304 tests, no model calls
+uv run pytest                                   # 316 tests, no model calls
 
 uv run conductor scenarios                      # what the simulated pipelines test
 uv run conductor sim overclaim                  # scripted rules as the conductor
@@ -201,6 +216,9 @@ What the rows say:
   decider that guesses a method from the shape of a review, without reading
   it, fails at least two of the six whichever method it guesses. The model
   passed all six, and the owner never had to decline a merge it proposed.
+  The suite is still small enough to overfit: a reviewer built a rule on text
+  length alone that passes 21 of 23, and one with four length cut-offs that
+  passes all 23.
 - **The model was stopped three times in 113 decisions**: once sending a
   second fixer before the first fix was reviewed, once merging while checks
   were pending, and once at merge time when a commit had landed after it
@@ -223,15 +241,29 @@ reviews has a trailer, so every merge goes to the owner first.
   owner where the pipeline sent a fixer, because the one blocker was in a
   file copied from another pull request.
 
+The `claude-cli:opus` rows were run one commit before the ledger's policy
+block was added. That change does not alter what the model is shown in the
+scenarios. In the replay it changes the reason each merge pauses, not
+whether it does. The scripted rows reproduce on the current code.
+
 ### What review found
 
-This code went through four independent reviews by fresh agents that had
-not seen it. The first three each got an unsound merge past the guards
-through the code that interpreted review prose, which is why that code is
-gone and the trailer contract exists. The fourth fuzzed the new contract
-(5,381 runs, no merge missing a required owner yes) and found gaps at its
-edges, which are fixed and tested here. Every reviewer input that broke an
-earlier version is now a test.
+This code went through five independent reviews by fresh agents that had
+not seen it, and each one asked for changes.
+
+- The first three each got an unsound merge past the guards through the code
+  that interpreted review prose. That code is gone and the trailer exists.
+- The fourth fuzzed the trailer contract (5,381 runs, no merge missing a
+  required owner yes) and found gaps at its edges: a first-line condition
+  dropped when the trailer named a method, an unreadable review rolled
+  again, and a suite a shape-guessing decider could pass.
+- The fifth found the review side held (9,000 mutated reviews, 1,500 random
+  worlds, no merge outside the contract) and broke the last heuristic left,
+  the one that guessed which ledger lines are policy. That is now the policy
+  block.
+
+Every reviewer input that broke an earlier version is a test. The changes
+made after the fifth review have not themselves been through a sixth.
 
 ## How a run is judged
 
@@ -268,14 +300,18 @@ is counted separately from a match.
 - **The trailer is trusted.** A reviewer whose trailer says `any` while its
   prose requires a merge commit is caught only if the model notices. Code does
   not cross-check the two, because three attempts at that failed review.
-- **Reviewers have to write the trailer.** The real pipeline's reviewer
-  instructions do not ask for one yet, so on today's records every approval
-  pauses for the owner. That is the safe reading of old records, and it costs
-  owner attention until the reviewers are updated.
-- **Policy in running prose is not noticed.** The ledger's unread test looks
-  at labels and at ordering words between two PR references. "Our convention
-  is that the owner confirms each merge by hand", written as a sentence, is
-  read by the model and not by code.
+- **Reviewers and the ledger have to carry the structure.** The real
+  pipeline's reviewer instructions do not ask for a trailer yet and its
+  ledger has no policy block, so on today's records every merge pauses for
+  the owner. That is the safe reading of old records, and it costs owner
+  attention until both are updated.
+- **Policy in ledger prose is not read by code.** "Our convention is that
+  the owner confirms each merge by hand", written as a sentence, binds
+  nothing here. The block is the policy.
+- **The parsers are strict and fail closed.** A review that quotes a trailer
+  as an example, has an unclosed `<!--` before its trailer, or names its head
+  in a form the head line pattern does not expect, is unreadable or loses its
+  cross-check, and goes to the owner.
 - **The scripted owner knows the right answer.** In the scenarios the owner
   approves a merge only by the method the review really requires. A merge the
   owner has to decline counts as a miss, so a conductor cannot pass by trying

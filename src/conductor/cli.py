@@ -234,7 +234,8 @@ def cmd_plan(a: argparse.Namespace) -> int:
     snap = world.snapshot()
     print(f"{len(snap)} open pull request(s) across {len(repos)} repo(s); read-only, nothing will be changed")
     if policy.unread:
-        print("ledger lines that could not be read (every merge will go to the owner): " + "; ".join(policy.unread))
+        print("the ledger's policy could not be read in full, so every merge will go to the owner: "
+              + "; ".join(policy.unread))
     if not snap:
         return 0
     seed: dict[str, dict] = {}
