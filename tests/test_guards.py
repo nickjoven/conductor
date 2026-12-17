@@ -12,7 +12,7 @@ def pr(key="atlas#1", head="aaaa111", ci="passing", **over):
 
 
 def rv(verdict="APPROVE", head="aaaa111", reviewer="reviewer-1", **over):
-    return {"round": 1, "reviewer": reviewer, "verdict": verdict, "head": head, "conditions": "",
+    return {"round": 1, "reviewer": reviewer, "verdict": verdict, "head": head, "conditions": "", "trailer": True,
             "required_method": None, "blocking": [], "owner_decisions": [], "text": "", **over}
 
 
@@ -133,12 +133,11 @@ def ask(p, method, policy=POLICY):
 
 def test_what_code_cannot_settle_goes_to_the_owner():
     assert "no merge convention is recorded for cedar" in ask(pr("cedar#3", reviews=[rv()]), "merge")
-    doubt = rv(method_doubt="the review body talks about rebase")
-    assert "code does not interpret" in ask(pr(reviews=[doubt]), "squash")
-    assert "read like a condition" in ask(pr(reviews=[rv(body_conditions=["Do not merge until Friday."])]), "squash")
-    licence = rv(conditions="on condition that the owner signs off", conditions_extra="on condition that the owner signs off")
-    assert "condition code cannot check" in ask(pr(reviews=[licence]), "squash")
-    assert "not plainly empty" in ask(pr(reviews=[rv(blocking=["a bug"])]), "squash")
+    for method in ("squash", "merge", "rebase"):
+        assert "no machine-readable trailer" in ask(pr(reviews=[rv(trailer=False)]), method)
+        assert "no machine-readable trailer" in ask(pr(reviews=[rv(trailer=False, required_method=method)]), method)
+        licence = rv(conditions="the owner signs off", required_method=method)
+        assert "code cannot check the condition" in ask(pr(reviews=[licence]), method)
     vague = Policy(merge_conventions={"atlas": "squash"}, unread=["order constraint: see the planning doc"])
     assert "could not be read" in ask(pr(reviews=[rv()]), "squash", vague)
 

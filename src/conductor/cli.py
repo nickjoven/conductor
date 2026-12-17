@@ -132,18 +132,25 @@ def cmd_resume(a: argparse.Namespace) -> int:
     scn, world, graph = _open(sd, a.thread, json.loads(mpath.read_text()))
     cfg = config_for(a.thread)
     snap = graph.get_state(cfg)
+    given = [f for f, on in (("--approve", a.approve), ("--deny", a.deny), ("--hold", a.hold),
+                             ("--continue", a.cont)) if on]
+    if not snap.next and not snap.values:  # the thread was created but the run never reached a checkpoint
+        print(f"thread {a.thread}: nothing was saved, starting the run\n")
+        state = drive(graph, cfg, owner=_owner(scn, world) if a.auto else None, on_update=printer)
+        code = report(scn.name, world, state, scn.policy)
+        _hint(a.thread, state)
+        return code
     if not snap.next:
-        print("this run is not waiting for anything")
+        print("this run is finished and is not waiting for anything")
         return report(scn.name, world, dict(snap.values), scn.policy)
     question = next((i.value for t in snap.tasks for i in t.interrupts), None)
     if question is None:  # the process died mid-run, for example on a model timeout
-        print(f"thread {a.thread}: no open question, continuing the run from its last checkpoint\n")
+        print(f"thread {a.thread}: no open question, continuing the run from its last checkpoint"
+              + (f" ({given[0]} ignored: there is nothing to answer)" if given else "") + "\n")
         state = drive(graph, cfg, CONTINUE, owner=_owner(scn, world) if a.auto else None, on_update=printer)
         code = report(scn.name, world, state, scn.policy)
         _hint(a.thread, state)
         return code
-    given = [f for f, on in (("--approve", a.approve), ("--deny", a.deny), ("--hold", a.hold),
-                             ("--continue", a.cont)) if on]
     allowed = ANSWERS[question["kind"]]
     if not given or given[0] not in allowed:
         print(f"the open question is a {question['kind']}: "

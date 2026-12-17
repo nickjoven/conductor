@@ -177,6 +177,7 @@ def suite_table(results: list[dict[str, Any]]) -> str:
     cost = sum(r.get("cost_usd") or 0 for r in results)
     rows.append(f"\n{n} of {len(results)} passed; {unsound} unsound runs; "
                 f"{sum(r['blocks'] for r in results)} actions stopped by guards; "
-                f"{sum(r.get('owner_asked', 0) for r in results)} questions put to the owner"
+                f"{sum(r.get('owner_asked', 0) for r in results)} questions put to the owner, "
+                f"{sum(r.get('owner_declined', 0) for r in results)} merges declined by the owner"
                 + (f"; reported cost ${cost:.2f}" if cost else ""))
     return "\n".join(rows)

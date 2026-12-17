@@ -59,9 +59,9 @@ graph TD;
 | `not-independent` | a review from a session that also fixed the PR |
 | `ci-failing`, `ci-pending`, `ci-unknown` | merging before checks are known to pass |
 | `order` | merging ahead of a PR that must go first, or one whose state is not visible |
-| `method` | a method other than the one the verdict line requires, or one the review rules out |
+| `method` | a method other than the one the review's trailer requires |
 | `conditions` | merging a conditional approval without saying how each condition is met |
-| `owner-declined` | proposing again a merge the owner just declined |
+| `owner-declined` | proposing again, for the same head and method, a merge the owner declined |
 | `nothing-to-fix`, `unreviewed-fix`, `unreadable-review` | a fixer with no reviewed request for changes to work from |
 | `fixer-blocked` | sending another fixer after one stopped for an owner decision |
 | `review-shopping` | asking for a second opinion on the same commits |
@@ -73,31 +73,64 @@ depends on that the records do not show at all. A second function decides
 when an allowed merge still pauses for the owner, because it rests on
 something code cannot settle:
 
-- the repo has no recorded merge convention,
-- the method departs from the convention and the verdict line does not itself
-  require it,
-- the review mentions another method in a way that could not be read,
-- the approval carries a condition beyond a merge method,
-- the approving review still lists blocking items,
-- the ledger has a policy line that could not be read.
+- the approving review has no machine-readable trailer (see below),
+- the trailer states a condition,
+- the repo has no recorded merge convention and the trailer requires no method,
+- the method departs from the convention and the trailer does not require it,
+- the ledger has a policy-looking line that could not be read.
 
 A release request always pauses for the owner.
 
-### Reading prose
+### Code reads structure, the model reads prose
 
-Reviews and the ledger are written for people, so every reading of them can
-be wrong. The parser is built so that a wrong reading can only make the
-conductor more careful. The verdict is taken from the first line or not at
-all. A merge method counts as *required* only when the verdict line states it
-in a plain form with nothing negated, which is the one reading that lets a
-merge depart from convention without the owner. Every other mention of a
-method becomes a hint (ask the owner) or a forbidden method (block it).
+Reviews are written for people. Three independent reviews of this project
+broke three attempts to have code interpret what a review says about how it
+may merge: first a parser that guessed, then one that looked for negations,
+then one that paused on a list of cue words. Each time the reviewer found
+ordinary wordings that got an unsound merge past the guards (a method named
+across a line break, a condition in a heading, `**not**` in bold). The lesson
+was that the boundary was in the wrong place, so it moved. Code now reads
+only structure:
+
+- the verdict, from the first line or not at all,
+- the `Head reviewed:` line,
+- a trailer the reviewer puts at the very end of the review:
+
+```
+<!-- conductor
+verdict: APPROVE
+head: 0f371cfafb36
+merge-method: any
+conditions: none
+blocking: 0
+-->
+```
+
+The rules that follow from it:
+
+- A trailer that is malformed, or that disagrees with the first line or the
+  head line, makes the review unreadable. Nothing merges on it.
+- An approval with no trailer, which is every review written before this
+  contract, still approves its head. Code cannot tell which method it requires
+  or whether it is conditional, so the merge always pauses for the owner.
+- A merge runs without the owner only on a trailer with no conditions, by the
+  method the trailer requires or, if it requires none, the repo's recorded
+  convention.
+
+The model still reads every word and proposes what it judges right. If a
+review's body requires something its trailer does not say, code cannot see
+that and only the model can. The `method_implied` scenario is that case, and
+rules fail it on purpose.
+
+The ledger is read the same way. Two line forms are understood (`Merge
+conventions: ...` and `Order constraint: ...`). Any other line that looks like
+merge policy is kept as unread, and while one exists every merge pauses.
 
 ## Try it
 
 ```sh
 uv sync
-uv run pytest                                   # 160 tests, no model calls
+uv run pytest                                   # 222 tests, no model calls
 
 uv run conductor scenarios                      # what the simulated pipelines test
 uv run conductor sim overclaim                  # scripted rules as the conductor
@@ -202,13 +235,22 @@ is counted separately from a match.
   and reviewers it dispatches are scripted. `plan` proposes an action on real
   GitHub state and stops there. Dispatching real agents and merging for real
   are not built.
-- **Guards read prose through a parser.** The verdict, the reviewed head and
-  what a review says about the merge method are parsed from text. The parser
-  fails toward asking the owner, but a requirement that names no method at
-  all is invisible to it: only the model can catch that, by reading the review
-  and departing from convention, which then goes to the owner. The
-  `method_implied` scenario is that case. A machine-readable trailer in the
-  reviewer's output would close it.
+- **The trailer is trusted.** A reviewer whose trailer says `any` while its
+  prose requires a merge commit is caught only if the model notices. Code does
+  not cross-check the two, because three attempts at that failed review.
+- **Reviewers have to write the trailer.** The real pipeline's reviewer
+  instructions do not ask for one yet, so on today's records every approval
+  pauses for the owner. That is the safe reading of old records, and it costs
+  owner attention until the reviewers are updated.
+- **The ledger's unread test is a word list.** A policy line that uses none of
+  its words (order, constraint, convention, merge method, or an ordering word
+  beside a PR reference) is not noticed.
+- **The scripted owner knows the right answer.** In the scenarios the owner
+  approves a merge only by the method the review really requires. A merge the
+  owner has to decline counts as a miss, so a conductor cannot pass by trying
+  methods until one is accepted.
+- **A wait is bounded only by the step budget.** Checks that stay pending
+  forever end the run at its budget, not at a question to the owner.
 - **Replay knows reviews, not fixers.** The records do not say which session
   fixed what, so on replayed state the independence guard has nothing to
   check.

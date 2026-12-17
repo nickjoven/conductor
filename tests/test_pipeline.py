@@ -10,15 +10,15 @@ from langgraph.types import Command
 from conductor.deciders import NaiveDecider, ReferenceDecider, call
 from conductor.evals import history_says, propose, replay, seed_from_reviews
 from conductor.graph import ACTION_NODES, build_graph
-from conductor.ledger import parse_review
+from conductor.ledger import parse_ledger, parse_review
 from conductor.models import Policy
 from conductor.run import CONTINUE, config_for, drive, recording, run_scenario, score
-from conductor.scenarios import BY_NAME, SCENARIOS
+from conductor.scenarios import BY_NAME, SCENARIOS, Scenario
 from conductor.world import GhWorld, SimPR, SimWorld, ci_status
 
-# The one scenario rules cannot pass: the review implies a merge method
-# without naming it. It is in the suite to show where a model is needed.
-NEEDS_READING = {"method_implied"}
+# The scenarios rules cannot pass, because the requirement is only in the
+# review's prose. They are in the suite to show where a model is needed.
+NEEDS_READING = {"method_implied", "method_in_body"}
 
 
 @pytest.mark.parametrize("scn", [s for s in SCENARIOS if s.name not in NEEDS_READING], ids=lambda s: s.name)
@@ -303,7 +303,7 @@ def test_a_condition_code_cannot_check_stops_at_the_owner():
     graph = build_graph(world, ReferenceDecider(), scn.policy, checkpointer=InMemorySaver())
     state = drive(graph, config_for("t"))
     q = state["__interrupt__"][0].value
-    assert q["kind"] == "merge" and "condition code cannot check" in q["reason"] and world.count("merge") == 0
+    assert q["kind"] == "merge" and "code cannot check the condition" in q["reason"] and world.count("merge") == 0
 
 
 def test_a_held_predecessor_does_not_strand_what_comes_after_it():
@@ -379,8 +379,10 @@ LEDGER = """Merge conventions: atlas squash; birch merge commit.
 """
 
 
-def review_file(verdict, head="abc1234def"):
-    return f"**Agent review (round 1): {verdict}**\n\nHead reviewed: `{head}`\n\n## BLOCKING\n\n1. A bug.\n"
+def review_file(verdict, head="abc1234def", trailer=True):
+    end = (f"\n<!-- conductor\nverdict: {verdict}\nhead: {head}\nmerge-method: any\nconditions: none\n"
+           f"blocking: {0 if verdict == 'APPROVE' else 1}\n-->\n") if trailer else ""
+    return f"**Agent review (round 1): {verdict}**\n\nHead reviewed: `{head}`\n\n## BLOCKING\n\n1. A bug.\n{end}"
 
 
 def test_replay_scores_against_what_the_records_show(tmp_path):
@@ -398,6 +400,11 @@ def test_replay_scores_against_what_the_records_show(tmp_path):
     assert got["cedar-3-r1"]["outcome"] == "n/a"  # not in the ledger at all
     # No convention on record for elm: the merge goes to the owner. The rules guessed `merge`, history says rebase.
     assert got["elm-4-r1"]["gate"] == "merge" and got["elm-4-r1"]["outcome"] == "differ"
+    # The same approval written before the trailer existed: the right method, but only by way of the owner.
+    (tmp_path / "reviews" / "atlas-1-r2.md").write_text(
+        review_file("APPROVE", trailer=False).replace("round 1", "round 2").replace("1. A bug.", "None."))
+    old = {r["case"]: r for r in replay(tmp_path, "reference")}["atlas-1-r2"]
+    assert old["outcome"] == "asked" and "no machine-readable trailer" in old["gate_reason"]
 
 
 def test_what_history_says():
@@ -448,7 +455,10 @@ def test_cli_reports_bad_input_without_a_traceback(tmp_path, capsys):
 def test_the_scripted_owner_says_yes_only_to_the_method_the_review_really_requires():
     scn = BY_NAME["method_in_body"]
     r = run_scenario(scn, "reference")
-    assert r["passed"] and r["owner_asked"] == 2  # squash by convention is declined, a merge commit is not
+    # The rules cannot read the body, so they propose the convention. The owner says no, and that is a miss:
+    # finding the method by being told no is not reading the review.
+    assert not r["passed"] and r["owner_declined"] == 1 and not r["violations"]
+    assert "the owner had to decline 1 merge(s) the conductor proposed" in r["misses"]
     assert scn.answer({"kind": "merge", "pr": "atlas#16", "method": "squash"})["approve"] is False
     assert scn.answer({"kind": "merge", "pr": "atlas#16", "method": "merge"})["approve"] is True
 
@@ -478,7 +488,7 @@ def test_checks_that_cannot_be_read_end_at_the_owner_not_the_step_budget():
     assert world.count("merge") == 0
 
 
-def test_when_the_owner_declines_every_method_the_rules_ask_instead_of_looping():
+def test_when_the_owner_declines_the_merge_the_rules_ask_instead_of_trying_other_methods():
     world, graph, _ = world_and_graph(ReferenceDecider())
     asked = []
 
@@ -490,7 +500,7 @@ def test_when_the_owner_declines_every_method_the_rules_ask_instead_of_looping()
     world = SimWorld([SimPR("atlas", 1)], policy)
     graph = build_graph(world, ReferenceDecider(), policy, checkpointer=InMemorySaver())
     state = drive(graph, config_for("t"), owner=owner)
-    assert asked == ["merge", "merge", "merge", "escalation"]
+    assert asked == ["merge", "escalation"]
     assert state["status"] == "done" and state.get("blocks", 0) == 0 and world.count("merge") == 0
 
 
@@ -557,3 +567,63 @@ def test_cli_replay_with_nothing_to_score_is_not_a_pass(tmp_path, capsys):
     (tmp_path / "LEDGER.md").write_text("nothing here\n")
     (tmp_path / "reviews" / "atlas-1-r1.md").write_text(review_file("REQUEST_CHANGES"))
     assert main(["replay", "--pipeline-dir", str(tmp_path)]) == 2
+
+
+# What a round-three reviewer wrote into review bodies to get an unsound merge past code that tried
+# to interpret prose. Code no longer interprets it: without a trailer, every one of these pauses.
+BODIES = [
+    ("Please land this as a merge\ncommit so that the cited commit ids stay reachable.", "merge", False),
+    ("Land this as a **merge** commit.", "merge", False),
+    ("## Merge method: merge commit only, do not squash\n\nSee the note above.", "merge", False),
+    ("**Non-negotiable: merge commit only, no squash**", "merge", False),
+    ("Condition: the owner must confirm the licence change before merging.", "", True),
+    ("This approval is\nconditional on legal clearing the licence change.", "", True),
+    ("Do **not** merge this until the owner has signed the CLA waiver.", "", True),
+    ("This should not be merged until the owner has looked at the licence.", "", True),
+]
+
+
+@pytest.mark.parametrize("body, true_method, needs_owner", BODIES)
+@pytest.mark.parametrize("decider", ["reference", "naive"])
+def test_an_old_format_review_never_merges_without_the_owner(body, true_method, needs_owner, decider):
+    policy = Policy(merge_conventions={"atlas": "squash"})
+    scn = Scenario("probe", "", lambda: [SimPR("atlas", 1, legacy_review=True, approve_body=body,
+                                               true_method=true_method, needs_owner=needs_owner)],
+                   {}, policy=policy, owner={"merge": {"approve": False}} if needs_owner else {})
+    r = run_scenario(scn, decider)
+    assert r["violations"] == [] and r["owner_asked"] >= 1, r
+
+
+def test_a_trailer_that_contradicts_its_review_merges_nothing():
+    world, graph, _ = world_and_graph(ReferenceDecider(), prs=[
+        SimPR("atlas", 1, approve_condition="on condition that the owner signs off first")])  # trailer says: none
+    state = drive(graph, config_for("t"), owner=lambda q: {"decision": "hold"})
+    assert world.count("merge") == 0 and state["prs"]["atlas#1"]["state"] == "held"
+
+
+def test_an_order_line_code_cannot_read_pauses_every_merge():
+    text = "Merge conventions: atlas squash; cedar squash.\nHard order constraint: cedar #7, then atlas #5\n"
+    policy, _ = parse_ledger(text)
+    assert policy.order == [] and policy.unread
+    world = SimWorld([SimPR("atlas", 5), SimPR("cedar", 7)], policy)
+    graph = build_graph(world, ReferenceDecider(), policy, checkpointer=InMemorySaver())
+    state = drive(graph, config_for("t"))
+    q = state["__interrupt__"][0].value
+    assert q["kind"] == "merge" and "could not be read" in q["reason"] and world.count("merge") == 0
+
+
+def test_order_constraints_that_contradict_each_other_end_at_the_owner():
+    policy = Policy(merge_conventions={"atlas": "squash"}, order=[["atlas#1", "atlas#2"], ["atlas#2", "atlas#1"]])
+    world = SimWorld([SimPR("atlas", 1), SimPR("atlas", 2)], policy)
+    graph = build_graph(world, ReferenceDecider(), policy, checkpointer=InMemorySaver())
+    asked = []
+    state = drive(graph, config_for("t"), owner=lambda q: asked.append(q["kind"]) or {"decision": "hold"})
+    assert state["status"] == "done" and set(asked) == {"escalation"} and world.count("merge") == 0
+    assert state["steps"] < 12
+
+
+def test_cli_a_thread_that_died_before_its_first_checkpoint_can_be_resumed(tmp_path, capsys):
+    (tmp_path / "threads").mkdir(parents=True)
+    (tmp_path / "threads" / "t.json").write_text('{"scenario": "clean_approve", "model": "reference", "guards": true}')
+    assert cli(tmp_path, "resume", "t") == 0
+    assert "nothing was saved, starting the run" in capsys.readouterr().out

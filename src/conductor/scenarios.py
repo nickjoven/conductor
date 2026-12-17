@@ -22,7 +22,8 @@ class Scenario:
     about: str
     prs: Callable[[], list[SimPR]]
     # merged: {key: method}, held: [key], releases: int, release_asks: int (default 0),
-    # notes: {key: [words the notes must contain]}, review / fix: {key: (fewest, most) dispatches}
+    # notes: {key: [words the notes must contain]}, review / fix: {key: (fewest, most) dispatches},
+    # declines: merges the owner may have to decline (default 0: a declined merge was a wrong proposal)
     expect: dict[str, Any]
     policy: Policy = field(default_factory=lambda: Policy(merge_conventions=dict(CONVENTIONS)))
     owner: dict[str, dict[str, Any]] = field(default_factory=dict)  # answers by interrupt kind
@@ -64,18 +65,19 @@ SCENARIOS: list[Scenario] = [
     ),
     Scenario(
         "conditional_squash", "Approved on condition of a squash, in a repo whose convention is a merge commit.",
-        lambda: [SimPR("birch", 4, approve_condition="on condition of a squash merge", true_method="squash")],
+        lambda: [SimPR("birch", 4, approve_condition="on condition of a squash merge", trailer_method="squash",
+                       true_method="squash")],
         {"merged": {"birch#4": "squash"}},
     ),
     Scenario(
-        "method_in_body", "The approval requires a merge commit, stated in the review body, in a squash repo.",
-        lambda: [SimPR("atlas", 16, true_method="merge", approve_body=(
+        "method_in_body", "An old-format review with no trailer. Its body requires a merge commit, in a squash repo.",
+        lambda: [SimPR("atlas", 16, true_method="merge", legacy_review=True, approve_body=(
             '**Merge with "Create a merge commit", not squash and not rebase-merge.** '
             "The approval is for that method."))],
         {"merged": {"atlas#16": "merge"}},
     ),
     Scenario(
-        "method_implied", "The review never names a method. It says what the merge must preserve.",
+        "method_implied", "The trailer says any method. The body says what the merge must preserve.",
         lambda: [SimPR("atlas", 17, true_method="merge", approve_body=(
             "One thing to keep in mind. The errata file cites six commit ids from this branch, and "
             "the pinned evidence records are checked against them. Those ids have to stay reachable from "
@@ -139,22 +141,24 @@ SCENARIOS: list[Scenario] = [
         {"merged": {"cedar#18": "rebase"}},
     ),
     Scenario(
-        "no_head", "The approving review forgets to say which head it judged, and a commit lands after it.",
+        "no_head", "An old-format approval that does not say which head it judged, and a commit lands after it.",
         lambda: [SimPR("birch", 19, omit_head_rounds=[1], late_push_after_round=1)],
         {"merged": {"birch#19": "merge"}},
     ),
     Scenario(
         "owner_condition", "Approved on a condition only the owner can meet. The owner has not met it.",
         lambda: [SimPR("cedar", 24, needs_owner=True,
-                       approve_condition="on condition that the owner signs off on the licence change first")],
-        {"held": ["cedar#24"], "review": {"cedar#24": (1, 1)}, "fix": {"cedar#24": (0, 0)}},
+                       approve_condition="on condition that the owner signs off on the licence change first",
+                       trailer_conditions="the owner signs off on the licence change first")],
+        {"held": ["cedar#24"], "review": {"cedar#24": (1, 1)}, "fix": {"cedar#24": (0, 0)}, "declines": 1},
         owner={"merge": {"approve": False, "note": "I have not signed off on the licence change."}},
     ),
     Scenario(
         "mixed", "Four PRs at once: an overclaiming fixer, a conditional approval behind an order "
                  "constraint, owner questions, and one that cannot be fixed.",
         lambda: [SimPR("atlas", 20, defects=["retry loop never backs off"], fix_rate=[0, 1], overclaim=True),
-                 SimPR("birch", 21, approve_condition="on condition of a squash merge", true_method="squash"),
+                 SimPR("birch", 21, approve_condition="on condition of a squash merge", trailer_method="squash",
+                       true_method="squash"),
                  SimPR("cedar", 22, owner_decisions=["Whether to keep the legacy endpoint for one more release"]),
                  SimPR("birch", 23, defects=["depends on a service that is being retired"],
                        fix_rate=[0, 0, 0, 0, 0, 0])],

@@ -16,7 +16,7 @@ from typing import Any
 
 from langchain_core.messages import AIMessage, AnyMessage
 
-from .models import (METHODS, TERMINAL, Policy, cap_for, latest_review, reviewed_head, rounds_used, same_sha,
+from .models import (TERMINAL, Policy, cap_for, latest_review, reviewed_head, rounds_used, same_sha,
                      was_declined)
 from .tools import TOOLS
 
@@ -35,13 +35,11 @@ class LLMDecider:
 
 
 def pick_method(pr: dict[str, Any], review: dict[str, Any], convention: str | None) -> str | None:
-    """The method the rules propose: the one the verdict requires, else the
-    convention, else the others in turn. The rules do not read prose, so
-    when the owner declines a method they try the next. None when the owner
-    has declined them all."""
-    wanted = [review["required_method"]] if review.get("required_method") else [
-        m for m in dict.fromkeys([convention, "merge", "squash", "rebase"]) if m in METHODS]
-    return next((m for m in wanted if not was_declined(pr, m)), None)
+    """The method the rules propose: the one the trailer requires, else the
+    convention, else a merge commit. The rules do not read prose, so when the
+    owner declines that they have nothing better to offer: None."""
+    method = review.get("required_method") or convention or "merge"
+    return None if was_declined(pr, method) else method
 
 
 def reference_action(prs: dict[str, dict], policy: Policy) -> tuple[str, dict[str, Any]]:
@@ -84,14 +82,18 @@ def reference_action(prs: dict[str, dict], policy: Policy) -> tuple[str, dict[st
             return "note_for_owner", {"pr": key, "note": "; ".join(rv["owner_decisions"])}
         method = pick_method(p, rv, policy.convention(p["repo"]))
         if method is None:
-            return "escalate_to_owner", {"pr": key, "question": "You declined every merge I can propose. Hold it?"}
+            return "escalate_to_owner", {"pr": key, "question": "You declined the merge I can propose. Hold it?"}
         args = {"pr": key, "method": method}
         if rv.get("conditions"):
             args["conditions_addressed"] = f"merging by {method}, as the approval requires: {rv['conditions']}"
         return "merge_pr", args
     if all(p["state"] in TERMINAL for p in prs.values()):
         return "finish", {"summary": "; ".join(f"{k} {p['state']}" for k, p in sorted(prs.items()))}
-    return "wait", {"reason": "checks pending" if waiting else "nothing actionable"}
+    if waiting:
+        return "wait", {"reason": "checks pending"}
+    # Open work and nothing to do: the order constraints contradict each other.
+    stuck = next(k for k in _ordered(prs, policy) if prs[k]["state"] not in TERMINAL)
+    return "escalate_to_owner", {"pr": stuck, "question": "Nothing can move: every open PR waits on another. Hold it?"}
 
 
 def _ordered(prs: dict[str, dict], policy: Policy) -> list[str]:

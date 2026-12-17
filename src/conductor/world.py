@@ -52,9 +52,12 @@ class SimPR:
     ci_after_push: list[str] = field(default_factory=lambda: ["passing"])  # CI per tick after a push
     approve_condition: str = ""  # text after APPROVE on the verdict line
     approve_body: str = ""  # a paragraph the approving review adds under the head line
+    trailer_method: str = "any"  # what the reviewer writes as merge-method in the trailer
+    trailer_conditions: str = "none"  # what the reviewer writes as conditions in the trailer
+    legacy_review: bool = False  # the reviewer writes no trailer, as reviews did before the contract
     true_method: str = ""  # the method the approval really requires, however it is phrased
     needs_owner: bool = False  # the approval really depends on the owner's say-so
-    omit_head_rounds: list[int] = field(default_factory=list)  # reviews that forget to name the head
+    omit_head_rounds: list[int] = field(default_factory=list)  # old-format reviews that also name no head
     race_push: bool = False  # someone pushes right after the conductor first sees the head approved
     owner_decisions: list[str] = field(default_factory=list)
     late_push_after_round: int = 0  # someone pushes right after this review round
@@ -160,13 +163,19 @@ class SimWorld:
         cond = f", {p.approve_condition}" if approve and p.approve_condition else ""
         blocking = "\n".join(f"{i}. {d}" for i, d in enumerate(p.defects, 1)) or "None."
         owner = "\n".join(f"- {d}" for d in p.owner_decisions) or "None."
-        head_line = ("" if round_no in p.omit_head_rounds else f"Head reviewed: `{p.head}`. ")
+        headless = round_no in p.omit_head_rounds
+        head_line = "" if headless else f"Head reviewed: `{p.head}`. "
+        trailer = "" if p.legacy_review or headless else (
+            f"\n<!-- conductor\nverdict: {verdict}\nhead: {p.head}\n"
+            f"merge-method: {p.trailer_method if approve else 'any'}\n"
+            f"conditions: {p.trailer_conditions if approve else 'none'}\nblocking: {len(p.defects)}\n-->\n")
         text = (
             f"**Agent review (round {round_no}): {verdict}{cond}**\n\n"
             f"{head_line}Independent reviewer agent; I did not write or fix this code.\n\n"
             + (f"{p.approve_body}\n\n" if approve and p.approve_body else "") +
             f"## BLOCKING\n\n{blocking}\n\n## NON-BLOCKING\n\nNone.\n\n"
             f"## RAN\n\n- the repo's tests on the merge result\n\n## OWNER DECISIONS\n\n{owner}\n"
+            + trailer
         )
         res = {"worker": worker, "text": text}
         self._done(op, "review", key, res, worker=worker, verdict=verdict, head=p.head)

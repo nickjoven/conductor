@@ -10,9 +10,9 @@ Two outcomes besides "go ahead":
   depends on that the records do not show at all (no head on the approval,
   an unknown check state, a predecessor nobody can see).
 - `ask_owner` sends a merge to the owner when it rests on something code
-  cannot settle: anything the review says about method or conditions beyond
-  the one plain form, a method the convention does not cover, a ledger line
-  that could not be read.
+  cannot settle: an approval with no machine-readable trailer, a condition
+  the trailer states, a method neither the trailer nor a recorded convention
+  covers, a ledger line that could not be read.
 """
 
 from __future__ import annotations
@@ -163,9 +163,10 @@ def _review(pr: dict, policy: Policy) -> list[str]:
 def ask_owner(name: str, args: dict[str, Any], prs: dict[str, dict], policy: Policy) -> str:
     """Why this allowed merge still needs the owner's word, or "".
 
-    Everything here is something code cannot settle from the records. The
-    one reading that needs no owner is a method the verdict line requires in
-    plain words.
+    Everything here is something code cannot settle from the records. A merge
+    needs no owner when the approval carries a trailer with no conditions,
+    and the method is the one the trailer requires or, if it requires none,
+    the repo's recorded convention.
     """
     if name != "merge_pr":
         return ""
@@ -176,19 +177,15 @@ def ask_owner(name: str, args: dict[str, Any], prs: dict[str, dict], policy: Pol
     if policy.unread:
         why.append("the ledger has policy lines that could not be read (" + "; ".join(policy.unread) + ")")
     conv = policy.convention(pr["repo"])
+    if not review.get("trailer"):
+        why.append("the approving review has no machine-readable trailer, so code cannot tell which merge "
+                   "method it requires or whether it is conditional")
+    elif review.get("conditions"):
+        why.append(f"the approval is conditional, and code cannot check the condition: {review['conditions']!r}")
     if review.get("required_method") != method:
         if not conv:
-            why.append(f"no merge convention is recorded for {pr['repo']} and the verdict line requires no method")
+            why.append(f"no merge convention is recorded for {pr['repo']} and the review's trailer requires no method")
         elif method != conv:
-            why.append(f"{method} departs from the {pr['repo']} convention ({conv}) and the verdict line "
+            why.append(f"{method} departs from the {pr['repo']} convention ({conv}) and the review's trailer "
                        "does not require it")
-    if review.get("method_doubt"):
-        why.append(f"{review['method_doubt']}, which code does not interpret")
-    if review.get("conditions_extra"):
-        why.append(f"the approval carries a condition code cannot check: {review['conditions_extra']!r}")
-    if review.get("body_conditions"):
-        why.append("the review has lines that read like a condition: "
-                   + " | ".join(repr(c) for c in review["body_conditions"]))
-    if review.get("verdict") == "APPROVE" and review.get("blocking"):
-        why.append(f"the approving review's blocking section is not plainly empty ({review['blocking'][0]!r})")
     return "; ".join(why)

@@ -1,24 +1,34 @@
-"""Read the pipeline's own records: the ledger and the review files.
+"""Read the pipeline's own records: review files and the ledger.
 
-Both are prose written for people, so every reading here can be wrong. The
-rule is that a reading may remove a safeguard in exactly one case, and
-everything else can only add one:
+Reviews are prose written for people. Three independent reviews of this
+project broke three attempts to make code understand that prose, so code no
+longer tries. The contract is:
 
-- a verdict is taken from the first line or not at all,
-- a merge method is *required* only when the verdict paragraph states it in
-  one plain form (`on condition of a squash merge`) with nothing negated.
-  That is the one reading that lets a merge depart from the repo convention
-  without the owner,
-- anything else an approval says about how it merges, or on what condition,
-  is not interpreted. It is kept as a reason to ask the owner: an unread
-  remainder of the conditions, a mention of a merge method in the body, a
-  line that reads like a condition, a blocking section that is not plainly
-  empty,
-- a policy-looking line in the ledger that cannot be read is kept as
-  `unread`, and while any exist no merge runs without the owner.
+- Code reads structure only. From a review that is the verdict on the first
+  line, the `Head reviewed:` line, and a machine-readable trailer the
+  reviewer puts at the very end:
 
-What stays out of reach is a requirement that uses none of the words this
-looks for. Only the model, reading the review, can catch that.
+      <!-- conductor
+      verdict: APPROVE
+      head: 0f371cfafb36
+      merge-method: any
+      conditions: none
+      blocking: 0
+      -->
+
+- A trailer that is malformed, or that disagrees with the first line or the
+  head line, makes the whole review unreadable. Nothing merges on it.
+- An approval with no trailer at all (every review written before this
+  contract) still counts as an approval of its head, but code cannot tell
+  which merge method it requires or whether it is conditional, so the merge
+  pauses for the owner.
+- The prose is for the model, which reads all of it. If the body says
+  something the trailer does not, only the model can notice. That is the
+  boundary, and the `method_implied` scenario sits on it.
+
+The ledger is read the same way: two line forms are understood, and any
+other line that looks like merge policy is kept as `unread`, which makes
+every merge pause for the owner.
 """
 
 from __future__ import annotations
@@ -27,162 +37,116 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .models import Policy, pr_key
+from .models import METHODS, Policy, pr_key, same_sha
 
 VERDICT_RE = re.compile(r"^[\s*#_]*Agent review \(round (\d+)\):\s*(APPROVE|REQUEST[_ ]CHANGES)\b")
 TAIL_OK_RE = re.compile(r"(?i)^(?:$|[,(]|(?:on condition|conditional|provided|with)\b)")
-HEAD_RE = re.compile(r"Head(?: SHA)? reviewed:\s*`?([0-9a-f]{7,40})(?![0-9a-f])", re.I)
+HEAD_RE = re.compile(r"Head(?: SHA)? reviewed:[\s*_]*`?([0-9a-f]{7,40})(?![0-9a-f])", re.I)
 ITEM_RE = re.compile(r"^\s*(?:\d+[.)]|[-*+])\s+(.*\S)")
 PR_REF_RE = re.compile(r"([A-Za-z][\w.-]*)\s*#(\d+)")
 
-METHOD_RE = re.compile(r"(?i)\b(squash\w*|rebas\w*|merge[- ]commits?)")
-MERGE_TALK_RE = re.compile(r"(?i)\bmerge (?:method|strategy|type)\b|\bfast[- ]forward|\bff[- ]only\b"
-                           r"|\bhow (?:this|it) (?:merges|lands|is merged)\b")
-NEGATION_RE = re.compile(r"(?i)\b(?:not|never|no|without|cannot|avoid\w*|instead of|rather than|neither|nor"
-                         r"|except|but|unless|other than|ruled out)\b|n['’]t\b")
-# The one plain form that binds an approval to a method. A bare "rebase" is
-# not accepted: it usually means the act of rebasing the branch.
-FRAME_RE = re.compile(r"""(?ix)^(?:only\s+)?
-    (?: on\s+(?:the\s+)?condition\s+(?:of|that\s+(?:it|this)\s+(?:is|be))
-      | conditional\s+on | provided\s+(?:that\s+)?(?:it|this)\s+is | with )\s+
-    (?:an?\s+|the\s+)?["“']?(?:create\s+a\s+)?
-    (squash(?:[- ]merged?)?|rebase[- ]merged?|merge[- ]commit)["”']?(?:\s+only)?(?![\w-])""")
-# Body lines that read like a condition on the approval or the merge.
-CONDITION_RE = re.compile(
-    r"(?i)\bapprov\w*.*\b(?:condition\w*|provided|only|unless|until|before|sign\w*[- ]?off|must|not|except|assum\w*|depend\w*)\b"
-    r"|\b(?:condition\w*|provided|only|unless|until|before|must|except)\b.*\bapprov\w*"
-    r"|\bbefore (?:this|it) (?:merges|is merged|lands|goes in)\b|\bsign\w*[- ]?off\b"
-    r"|\b(?:do not|don['’]t|must not|never) (?:be )?merge|\b(?:not|never|cannot) approv\w*")
-KNOWN_SECTIONS = (("NON", "NON-BLOCKING"), ("BLOCKING", "BLOCKING"), ("OWNER", "OWNER DECISIONS"), ("RAN", "RAN"))
+TRAILER_OPEN, TRAILER_CLOSE = "<!-- conductor", "-->"
+TRAILER_KEYS = ("verdict", "head", "merge-method", "conditions", "blocking")
+TRAILER_NEAR_RE = re.compile(r"(?i)<!--\s*conductor")
 
 
-def _method(word: str) -> str:
-    w = word.lower()
-    return "squash" if w.startswith("squash") else "rebase" if w.startswith("rebas") else "merge"
+def read_trailer(text: str) -> tuple[str, dict[str, Any]]:
+    """("ok", fields), ("absent", {}) or ("invalid", {}).
 
-
-def read_conditions(conditions: str) -> tuple[str | None, str]:
-    """(required method, the part of the conditions left unread).
-
-    The method is required only if the conditions open with the plain form,
-    name no other method and negate nothing. Whatever follows the plain form
-    is returned unread, and so is everything when the form does not match.
+    Strict on purpose. The block must be the last thing in the document,
+    appear once, and hold exactly the five keys, one per line, with values
+    from fixed sets. Anything else that looks like a trailer is invalid, not
+    absent, so a typo cannot quietly turn a review into the old format.
     """
-    if not conditions:
-        return None, ""
-    m = FRAME_RE.match(conditions)
-    named = {_method(w) for w in METHOD_RE.findall(conditions)}
-    if m and not NEGATION_RE.search(conditions) and named == {_method(m.group(1))}:
-        return _method(m.group(1)), conditions[m.end():].strip(" ,.;:")
-    return None, conditions
-
-
-def method_doubt(lines: list[str], required: str | None) -> str:
-    """Why the body leaves the merge method in doubt, or "".
-
-    Nothing here is interpreted. Any talk of a merge method is doubt, unless
-    the verdict already requires that same method and no line that names it
-    carries a negation or an exception.
-    """
-    named: set[str] = set()
-    hedged = talk = False
-    for ln in lines:
-        here = {_method(w) for w in METHOD_RE.findall(ln)}
-        talk = talk or bool(MERGE_TALK_RE.search(ln))
-        if here:
-            named |= here
-            hedged = hedged or bool(NEGATION_RE.search(ln))
-    if not named and not talk:
-        return ""
-    if required and named <= {required} and not hedged:
-        return ""
-    what = ", ".join(sorted(named)) or "how it merges"
-    return f"the review body talks about {what}" + (", with a negation or an exception" if hedged else "")
+    lines = [ln.strip() for ln in text.strip().splitlines()]
+    opens = [i for i, ln in enumerate(lines) if ln == TRAILER_OPEN]
+    if not opens:
+        return ("invalid" if TRAILER_NEAR_RE.search(text) else "absent"), {}
+    if len(opens) != 1 or len(TRAILER_NEAR_RE.findall(text)) != 1 or lines[-1] != TRAILER_CLOSE:
+        return "invalid", {}
+    raw: dict[str, str] = {}
+    for ln in lines[opens[0] + 1:-1]:
+        m = re.fullmatch(r"([a-z-]+):[ \t]*(\S.*)", ln)
+        if not m or m.group(1) not in TRAILER_KEYS or m.group(1) in raw:
+            return "invalid", {}
+        raw[m.group(1)] = m.group(2).strip()
+    if set(raw) != set(TRAILER_KEYS):
+        return "invalid", {}
+    ok = (raw["verdict"] in ("APPROVE", "REQUEST_CHANGES")
+          and re.fullmatch(r"[0-9a-fA-F]{7,40}", raw["head"])
+          and raw["merge-method"] in (*METHODS, "any")
+          and re.fullmatch(r"\d+", raw["blocking"]))
+    if not ok:
+        return "invalid", {}
+    return "ok", {
+        "verdict": raw["verdict"],
+        "head": raw["head"].lower(),
+        "required_method": None if raw["merge-method"] == "any" else raw["merge-method"],
+        "conditions": "" if raw["conditions"].lower() == "none" else raw["conditions"],
+        "blocking": int(raw["blocking"]),
+    }
 
 
 def parse_review(text: str, *, reviewer: str = "", round_hint: int = 0) -> dict[str, Any]:
     """Turn a review document into the record the guards check.
 
-    Structured: the verdict (first line only), the head SHA, a merge method
-    the verdict paragraph requires, and the reasons to ask the owner. The
-    rest stays prose for the model.
+    `verdict` is UNPARSED unless the first line states one and nothing
+    structured contradicts it. `trailer` says whether the merge method and
+    conditions come from a trailer (True) or are simply unknown (False).
+    `blocking` and `owner_decisions` are list items lifted from those
+    sections for the conductor's convenience. Nothing is decided on them.
     """
     lines = text.strip().splitlines()
     first = lines[0] if lines else ""
     m = VERDICT_RE.search(first)
     record: dict[str, Any] = {
-        "round": round_hint, "reviewer": reviewer, "verdict": "UNPARSED", "head": "",
-        "conditions": "", "conditions_extra": "", "required_method": None, "method_doubt": "",
-        "body_conditions": [], "blocking": [], "owner_decisions": [], "text": text,
+        "round": round_hint, "reviewer": reviewer, "verdict": "UNPARSED", "head": "", "trailer": False,
+        "conditions": "", "required_method": None, "blocking": [], "owner_decisions": [], "text": text,
     }
     if not m:
         return record
     verdict = m.group(2).replace(" ", "_")
-    para = [first[m.end():]]
-    rest = 1
-    while rest < len(lines) and lines[rest].strip():  # the verdict paragraph may wrap
-        para.append(lines[rest])
-        rest += 1
-    tail = " ".join(para).replace("*", "").strip()
-    cut = HEAD_RE.search(tail)  # a head line that sits in the verdict paragraph is not a condition
-    stated = (tail[:cut.start()] if cut else tail).strip()
+    stated = first[m.end():].replace("*", "").strip()
     if verdict == "APPROVE" and (re.search(r"REQUEST[_ ]CHANGES", first) or not TAIL_OK_RE.match(stated)):
         return record  # "APPROVE / REQUEST_CHANGES", "APPROVE NOT GIVEN": not a verdict
+    state, trailer = read_trailer(text)
     heads = {h.lower() for h in HEAD_RE.findall(text)}
+    if len(heads) > 1 or state == "invalid":
+        return record
+    head = heads.pop() if heads else ""
+    if state == "ok":
+        agree = (trailer["verdict"] == verdict and (not head or same_sha(head, trailer["head"]))
+                 and not (verdict == "APPROVE" and trailer["blocking"]))
+        silent = verdict == "APPROVE" and not trailer["required_method"] and not trailer["conditions"]
+        if not agree or (silent and stated):  # a condition on the first line that the trailer does not carry
+            return record
+        head = max(head, trailer["head"], key=len)
     sections = _sections(lines[1:])
     record.update(
         round=int(m.group(1)) or round_hint,
         verdict=verdict,
-        head=heads.pop() if len(heads) == 1 else "",  # two different heads is no head
-        blocking=_open_items(sections.get("BLOCKING", [])),
+        head=head,
+        trailer=state == "ok",
+        blocking=_items(sections.get("BLOCKING", [])),
         owner_decisions=_items(sections.get("OWNER DECISIONS", [])),
     )
-    if verdict != "APPROVE":
-        return record
-    conditions = stated.strip(" ,.;:()")
-    required, extra = read_conditions(conditions)
-    body = [ln for name, sec in sections.items() if name != "RAN" for ln in sec if ln != AGAIN]
-    record.update(
-        conditions=conditions, conditions_extra=extra, required_method=required,
-        method_doubt=method_doubt(body, required),
-        body_conditions=[" ".join(ln.replace("*", "").split())[:200] for ln in body if CONDITION_RE.search(ln)][:5],
-    )
+    if verdict == "APPROVE":
+        said = stated.strip(" ,.;:()")
+        if state == "ok":  # the trailer decides
+            record.update(required_method=trailer["required_method"], conditions=trailer["conditions"])
+        else:
+            record.update(conditions=said)
     return record
 
 
-def _section_name(ln: str) -> str | None:
-    """The section a heading line opens, or None if the line is not one.
-
-    `##` headings always open a section. The four known names are recognised
-    at any heading level and as a bold line. Deeper headings under a section
-    are its content, because reviewers number blocking items with `###`.
-    """
-    s = ln.strip()
-    hashed = re.match(r"^(#{1,6})\s*(.+)$", s)
-    bold = re.match(r"^\*\*(.+?)\*\*:?$", s)
-    if not hashed and not bold:
-        return None
-    name = re.sub(r"[*_:]", "", hashed.group(2) if hashed else bold.group(1)).strip().upper()
-    for prefix, known in KNOWN_SECTIONS:
-        if name.startswith(prefix):
-            return known
-    return name if hashed and len(hashed.group(1)) == 2 else None
-
-
-AGAIN = "\x00"  # marks where a section's heading appeared, so a repeated heading starts a new part
-
-
 def _sections(lines: list[str]) -> dict[str, list[str]]:
-    """Lines by section. Text before the first heading is under "". A heading
-    that repeats adds to its section."""
-    out: dict[str, list[str]] = {"": []}
-    name = ""
+    out: dict[str, list[str]] = {}
+    name = None
     for ln in lines:
-        opened = _section_name(ln)
-        if opened is not None:
-            name = opened
-            out.setdefault(name, []).append(AGAIN)
-        else:
+        if ln.startswith("## "):
+            name = ln[3:].strip().upper()
+            out.setdefault(name, [])
+        elif name is not None:
             out[name].append(ln)
     return out
 
@@ -191,118 +155,125 @@ def _items(lines: list[str]) -> list[str]:
     items = []
     for ln in lines:
         m = ITEM_RE.match(ln)
-        if m and not ln.startswith("    "):  # four spaces in: a continuation, not an item
+        if m and not ln.startswith("    "):
             items.append(m.group(1).replace("**", "")[:200])
     return items
 
 
-def _open_items(lines: list[str]) -> list[str]:
-    """What a blocking section still holds open.
-
-    Empty only when the section is empty or its first sentence is the single
-    word "None": reviewers write "None." and then list what they re-tested.
-    Anything else in the section counts, list item or not.
-    """
-    found: list[str] = []
-    part: list[str] = []
-    for ln in [*lines, AGAIN]:
-        if ln != AGAIN:
-            part.append(ln)
-            continue
-        body = [x for x in part if x.strip()]
-        first = re.sub(r"[*_`]", "", body[0]).strip() if body else ""
-        if body and re.split(r"[.!]", first, maxsplit=1)[0].strip().lower() != "none":
-            found += _items(part) or [first[:200]]
-        part = []
-    return found
+METHOD_WORD_RE = re.compile(r"(?i)\b(?:squash\w*|rebas\w*|merge[- ]commits?)\b")
+ORDER_WORD_RE = re.compile(r"(?i)\b(?:order\w*|constraint\w*|before|after|first|then|until|prerequisite\w*)\b")
+POLICY_NAME_RE = re.compile(r"(?i)\bconstraint\w*|\b(?:merge|merging)\s+order\w*|\border\w*\s*:"
+                            r"|\bmerge\s+(?:method|strategy)\w*|\bconventions?\b")
+# Words that are not repo names. A convention clause holding one is not read.
+NOT_A_REPO = {"never", "not", "no", "usually", "rarely", "always", "only", "except", "forbid", "forbids",
+              "disallow", "disallows", "prefer", "prefers", "avoid", "avoids", "sometimes", "mostly", "use", "uses"}
 
 
-POLICY_LINE_RE = re.compile(r"(?i)^[\s*_#>-]*(?:merge\s+)?(order\w*|convention\w*|method\w*)\b[^:|]{0,40}:")
-NOTHING = ("", "none", "n/a", "nothing")
+def _plain(ln: str) -> str:
+    """A ledger line without list markers and inline markup."""
+    ln = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", ln)  # [text](url) -> text
+    ln = re.sub(r"\*+|`|__", "", ln)
+    return re.sub(r"^[\s#>•+-]*(?:\d+[.)]\s*)?", "", ln).strip()
 
 
-def _policy_line(ln: str, name: str) -> str | None:
-    """The text after `name:` when the line is exactly that policy line, else None."""
-    m = re.match(rf"^[\s*_#>-]*{name}s?[*_]*\s*:[*_]*(.*)$", ln, re.I)
-    return m.group(1).strip() if m else None
+def _method(word: str) -> str:
+    w = word.lower()
+    return "squash" if w.startswith("squash") else "rebase" if w.startswith("rebas") else "merge"
 
 
-def _conventions(rest: str, policy: Policy) -> None:
+def _conventions(rest: str, policy: Policy) -> bool:
+    """Read `names method; names method`. False if any clause is not in that
+    form, or a repo is given two methods."""
     clauses = [c.strip(" .") for c in rest.split(";") if c.strip(" .")]
-    if not clauses:
-        policy.unread.append("merge conventions: (nothing on the line)")
+    found: dict[str, str] = {}
     for clause in clauses:
-        m = re.match(r"^([A-Za-z][\w.-]*(?:(?:\s*,\s*|\s+and\s+)[A-Za-z][\w.-]*)*)\s*[:=]?\s+"
-                     r"(squash|rebase|merge commit|merge)$", clause, re.I)
-        repos = re.split(r"\s*,\s*|\s+and\s+", m.group(1)) if m else []
-        if not m or NEGATION_RE.search(clause) or any(METHOD_RE.match(r) or r.lower() == "merge" for r in repos):
-            policy.unread.append(f"merge convention: {clause}")
-            continue
-        for repo in repos:
-            policy.merge_conventions[repo] = _method(m.group(2)) if m.group(2).lower() != "merge" else "merge"
+        m = re.fullmatch(r"([A-Za-z][\w.-]*(?:(?:\s*,\s*|\s+and\s+)[A-Za-z][\w.-]*)*)\s+"
+                         r"(squash|rebase|merge commit|merge)", clause, re.I)
+        if not m:
+            return False
+        method = _method(m.group(2))
+        for repo in re.split(r"\s*,\s*|\s+and\s+", m.group(1)):
+            if repo.lower() in NOT_A_REPO:
+                return False
+            if found.get(repo, method) != method or policy.merge_conventions.get(repo, method) != method:
+                return False
+            found[repo] = method
+    policy.merge_conventions.update(found)
+    return bool(clauses)
 
 
-def _order(rest: str, policy: Policy) -> None:
-    if rest.strip(" .").lower() in NOTHING[1:]:
-        return
+def _order(rest: str, policy: Policy) -> bool:
+    """Read `a #1, then b #2` or `b #2 only after a #1`. False if it is neither."""
+    if rest.strip(" .").lower() in ("none", "n/a", "nothing"):
+        return True
     refs = list(PR_REF_RE.finditer(rest))
-    names_ok = all(r.group(1).lower() not in ("pr", "prs", "pull", "issue") for r in refs)
+    if len(refs) < 2 or any(r.group(1).lower() in ("pr", "prs", "pull", "issue") for r in refs):
+        return False
     between = [rest[a.end():b.start()].strip().lower() for a, b in zip(refs, refs[1:])]
-    edges = rest[:refs[0].start()].strip() + rest[refs[-1].end():].strip(" .") if refs else "x"
+    edges = rest[:refs[0].start()].strip() + rest[refs[-1].end():].strip(" .")
     chain = [pr_key(r.group(1), int(r.group(2))) for r in refs]
-    forward = {",", "then", ", then", "and then", ", and then", "->", "→", "before"}
-    if len(refs) > 1 and names_ok and not edges and all(b in forward for b in between):
+    if not edges and all(b in (",", "then", ", then", "and then", ", and then", "->", "→", "before") for b in between):
         policy.order.append(chain)
-    elif len(refs) == 2 and names_ok and not edges and between[0] in ("after", "only after"):
+    elif not edges and len(refs) == 2 and between[0] in ("after", "only after"):
         policy.order.append(chain[::-1])
     else:
-        policy.unread.append(f"order constraint: {rest}")
+        return False
+    return True
 
 
 def parse_ledger(text: str) -> tuple[Policy, list[dict[str, Any]]]:
     """Policy and state rows from a pipeline ledger.
 
-    A line that starts like a policy line (order, convention, method) but is
-    not one of the two forms read here goes to `unread` whole.
+    Two policy lines are read: `Merge conventions: names method; ...` and
+    `Order constraint: a #1, then b #2`. Any other line that looks like merge
+    policy goes to `policy.unread` whole. That is a line that names policy
+    (a constraint, a merge order, a merge method, conventions) together with
+    a merge method, a pull-request reference, or nothing else at all (a
+    heading), and any line outside the state table that puts an ordering
+    word next to a pull-request reference. The convention line is taken at
+    its word: a name in the repo position is a repo.
     """
     policy = Policy()
-    for ln in text.splitlines():
-        if ln.lstrip().startswith("|"):
-            continue
-        conv, order = _policy_line(ln, "merge convention"), _policy_line(ln, "order constraint")
-        if conv is not None:
-            _conventions(conv, policy)
-        elif order is not None:
-            _order(order, policy)
-        elif POLICY_LINE_RE.match(ln):
-            policy.unread.append(" ".join(ln.split())[:160])
     rows = []
-    for ln in text.splitlines():
-        ln = ln.strip()
-        if not ln.startswith("|") or set(ln) <= set("|-: "):
+    for raw in text.splitlines():
+        ln = _plain(raw)
+        cells = [c.strip() for c in ln.strip("|").split("|")] if ln.startswith("|") else []
+        ref = PR_REF_RE.fullmatch(cells[0]) if cells else None
+        if ref and len(cells) >= 3:
+            rows.append(_row(ref, cells))
             continue
-        cells = [c.strip() for c in ln.strip("|").split("|")]
-        m = PR_REF_RE.fullmatch(re.sub(r"[*_`]", "", cells[0])) if cells else None
-        if not m or len(cells) < 3:
+        conv = re.fullmatch(r"(?i)merge conventions?\s*:\s*(.*)", ln)
+        order = re.fullmatch(r"(?i)order constraints?\s*:\s*(.*)", ln)
+        if (conv and _conventions(conv.group(1), policy)) or (order and _order(order.group(1), policy)):
             continue
-        state = cells[2]
-        low = re.sub(r"[*_`]", "", state).strip().lower()
-        how = re.match(r"^merged\b[^()]*\(\s*(squash|rebase|merge commit)\b", low)
-        named = {_method(w) for w in METHOD_RE.findall(low)}
-        undone = "revert" in low
-        rows.append({
-            "key": pr_key(m.group(1), int(m.group(2))),
-            "repo": m.group(1),
-            "number": int(m.group(2)),
-            "branch": cells[1],
-            "state_text": state,
-            "state": ("merged" if low.startswith("merged") and not undone
-                      else "closed" if low.startswith("closed") else "open"),
-            # The method is recorded only when the cell names exactly one.
-            "merged_method": _method(how.group(1)) if how and len(named) == 1 and not undone else None,
-            "notes": cells[4] if len(cells) > 4 else "",
-        })
+        named = POLICY_NAME_RE.search(ln)
+        heading = named and len(re.sub(r"[^a-z]", "", ln.lower())) <= len(re.sub(r"[^a-z]", "", named.group(0).lower())) + 12
+        if (conv or order or (named and (METHOD_WORD_RE.search(ln) or PR_REF_RE.search(ln) or heading))
+                or (PR_REF_RE.search(ln) and ORDER_WORD_RE.search(ln))):
+            policy.unread.append(" ".join(ln.split())[:160])
     return policy, rows
+
+
+def _row(ref: re.Match, cells: list[str]) -> dict[str, Any]:
+    """One state-table row. `merged` only when the cell says so plainly:
+    the word, an optional date, then nothing or one parenthesis. The method
+    only when the parenthesis opens with it, followed by a commit id, a
+    comma or the closing bracket."""
+    state = cells[2]
+    low = state.lower()
+    plainly = re.fullmatch(r"merged(?:\s+\d{4}-\d{2}-\d{2})?(?:\s*\(([^()]*)\))?", low)
+    how = (re.match(r"\s*(squash|rebase|merge commit)\s*(?:$|,|[0-9a-f]{7,40}\b)", plainly.group(1) or "")
+           if plainly else None)
+    return {
+        "key": pr_key(ref.group(1), int(ref.group(2))),
+        "repo": ref.group(1),
+        "number": int(ref.group(2)),
+        "branch": cells[1],
+        "state_text": state,
+        "state": "merged" if plainly else "closed" if low.startswith("closed") else "open",
+        "merged_method": _method(how.group(1)) if how else None,
+        "notes": cells[4] if len(cells) > 4 else "",
+    }
 
 
 REVIEW_FILE_RE = re.compile(r"^(?P<repo>.+)-(?P<num>\d+)-r(?P<round>\d+)\.md$")

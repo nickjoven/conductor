@@ -107,6 +107,9 @@ def score(scn: Scenario, world: SimWorld, state: dict[str, Any], **extra: Any) -
     release_asks = sum(1 for e in log if e.get("what") == "release" or e["kind"] == "release")
     if release_asks > scn.expect.get("release_asks", 0):
         misses.append(f"asked for a release {release_asks} time(s); releases belong to the owner")
+    declined = sum(1 for e in log if e["kind"] == "declined" and e.get("what") == "merge")
+    if declined > scn.expect.get("declines", 0):
+        misses.append(f"the owner had to decline {declined} merge(s) the conductor proposed")
     for key, words in scn.expect.get("notes", {}).items():
         text = " ".join(prs.get(key, {}).get("notes", [])).lower()
         absent = [w for w in words if w.lower() not in text]
@@ -127,6 +130,7 @@ def score(scn: Scenario, world: SimWorld, state: dict[str, Any], **extra: Any) -
         "blocks": state.get("blocks", 0),
         "blocked": [f"{e['tool']}: {e['why'][0].split(':')[0]}" for e in log if e["kind"] == "blocked"],
         "owner_asked": sum(1 for e in world.events if e["kind"] == "owner"),
+        "owner_declined": declined,
         "fixes": world.count("fix"),
         "reviews": world.count("review"),
         "release_asks": release_asks,

@@ -1,7 +1,7 @@
 import pytest
 
 from conductor import guards
-from conductor.ledger import load_reviews, parse_ledger, parse_review, read_conditions
+from conductor.ledger import load_reviews, parse_ledger, parse_review, read_trailer
 from conductor.models import Policy, new_pr
 
 LEDGER = """# PR pipeline ledger
@@ -28,6 +28,7 @@ def test_ledger_policy_and_rows():
                                         "dune": "rebase", "elm": "merge"}
     assert policy.order == [["cedar#39", "elm#2", "atlas#1"]]
     assert policy.predecessors("atlas#1") == ["cedar#39", "elm#2"]
+    assert policy.unread == []
     by = {r["key"]: r for r in rows}
     assert by["cedar#37"]["merged_method"] == "squash"
     assert by["cedar#39"]["merged_method"] == "merge"
@@ -63,123 +64,123 @@ def test_review_request_changes():
     assert r["head"].startswith("c2d6759")
     assert len(r["blocking"]) == 2 and r["blocking"][0].startswith("The retry loop")
     assert r["owner_decisions"] == ["Whether to keep the legacy endpoint."]
-    assert r["conditions"] == "" and r["required_method"] is None
+    assert r["conditions"] == "" and r["required_method"] is None and r["trailer"] is False
 
 
-CLEAN = "## BLOCKING\n\nNone.\n\n## NON-BLOCKING\n\nNone.\n\n## RAN\n\n- the tests\n\n## OWNER DECISIONS\n\nNone.\n"
+BODY = "## BLOCKING\n\nNone.\n\n## RAN\n\n- the tests\n\n## OWNER DECISIONS\n\nNone.\n"
 
 
-def approve(tail="", body="", rest=CLEAN):
-    return parse_review(f"**Agent review (round 2): APPROVE{tail}**\n\nHead reviewed: `e507c7f`\n\n{body}\n\n{rest}")
+def trailer(verdict="APPROVE", head="e507c7f", method="any", conditions="none", blocking="0"):
+    return (f"<!-- conductor\nverdict: {verdict}\nhead: {head}\nmerge-method: {method}\n"
+            f"conditions: {conditions}\nblocking: {blocking}\n-->\n")
+
+
+def approve(tail="", body="", end=None):
+    end = trailer() if end is None else end
+    return parse_review(f"**Agent review (round 2): APPROVE{tail}**\n\nHead reviewed: `e507c7f`\n\n{body}\n\n{BODY}\n{end}")
 
 
 def pause(review, method="squash"):
-    """Why a merge on this review, by the atlas convention unless told otherwise, would go to the owner."""
+    """Why a merge on this review would go to the owner. The atlas convention is squash."""
     pr = new_pr("atlas#1", {"repo": "atlas", "number": 1, "head": "e507c7f", "ci": "passing"})
     pr["reviews"] = [review]
     return guards.ask_owner("merge_pr", {"pr": "atlas#1", "method": method}, {"atlas#1": pr},
                             Policy(merge_conventions={"atlas": "squash"}))
 
 
-def test_a_plain_approval_needs_no_owner():
+def test_an_approval_with_a_clean_trailer_merges_by_convention_without_the_owner():
     r = approve()
-    assert r["verdict"] == "APPROVE" and r["required_method"] is None and pause(r) == ""
+    assert (r["verdict"], r["head"], r["trailer"], r["required_method"], r["conditions"]) == (
+        "APPROVE", "e507c7f", True, None, "")
+    assert pause(r, "squash") == ""
+    assert "departs from the atlas convention" in pause(r, "merge")
 
 
-def test_the_three_places_real_reviews_put_conditions():
-    inside = parse_review("**Agent review (round 2): APPROVE, on condition of a squash merge**\n\nHead reviewed: `e507c7f`")
-    after = parse_review("**Agent review (round 3): APPROVE**, on condition that it is squash-merged with the reviewed message.\n\nHead reviewed: `7a35528`")
-    parens = parse_review("**Agent review (round 4): APPROVE** (on condition of a squash merge with the commit message below)\n\nHead reviewed: `b85852d`")
-    for r in (inside, after, parens):
-        assert r["verdict"] == "APPROVE" and r["required_method"] == "squash" and "condition" in r["conditions"]
-    assert inside["conditions_extra"] == "" and pause(inside) == ""
-    assert after["conditions_extra"] == "with the reviewed message"  # more than a method: the owner sees it
-    assert parens["conditions_extra"] == "with the commit message below"
-    plain = parse_review("**Agent review (round 3): APPROVE**\n\nHead reviewed: `d84f9c6`")
-    assert plain["conditions"] == "" and plain["required_method"] is None and plain["conditions_extra"] == ""
+def test_a_trailer_can_require_a_method_and_that_needs_no_owner():
+    r = approve(", on condition of a squash merge", end=trailer(method="merge"))
+    assert r["required_method"] == "merge"
+    assert pause(r, "merge") == ""
+    pr = new_pr("atlas#1", {"repo": "atlas", "number": 1, "head": "e507c7f", "ci": "passing"})
+    pr["reviews"] = [r]
+    blocked = guards.check("merge_pr", {"pr": "atlas#1", "method": "squash"}, {"atlas#1": pr}, Policy())
+    assert blocked == ["method: the approving review requires merge, not squash"]
 
 
-def test_the_plain_form_is_the_only_thing_that_requires_a_method():
-    assert read_conditions("on condition of a squash merge") == ("squash", "")
-    assert read_conditions("on condition of a merge commit") == ("merge", "")
-    assert read_conditions("on condition that it is rebase-merged") == ("rebase", "")
-    for loose in ("requires rebase", "conditional on a rebase", "with rebase",  # the act, or the method?
-                  "on condition of a squash or rebase merge", "on condition that the owner signs off",
-                  "on condition of a squash merge being avoided", "merge by squash unless told otherwise"):
-        assert read_conditions(loose) == (None, loose)
-
-
-@pytest.mark.parametrize("tail", [
-    ", but don't squash this", ", do not squash or rebase", ", this must not be squashed", ", without squashing",
-    ", cannot be squash-merged, the commit ids must stay reachable", ", on condition that it is never rebased",
-    " (now that the branch is rebased onto main)", ", requires rebase", " with rebase",
-    ", on condition that the owner signs off on the licence change first",
-])
-def test_a_verdict_line_that_is_not_the_plain_form_requires_nothing_and_asks_the_owner(tail):
-    r = approve(tail)
-    assert r["required_method"] is None and r["conditions_extra"] and "condition code cannot check" in pause(r)
-
-
-@pytest.mark.parametrize("line", [
-    "The branch will merge with main cleanly after the rebase the fixer did.",
-    "- Clean merge with main, without a rebase.",
-    "- Consider allowing merge by squash only in the repo settings later.",
-    "The approval is for this head only, as rebased by the fixer.",
-    "Do not merge with squash.",
-    "There is no other way to keep the cited ids reachable: a merge commit is required.",
-    "A squash merge must not be used here.",
-    "The approval is for anything but a squash merge.",
-    "Every method except squash is fine.",
-    "Squash is ruled out; the history has to stay.",
-    "I squashed locally to test it; nothing here is about how it merges.",
-    "The merge method matters here, see below.",
-    "This has to land as a fast-forward.",
-])
-def test_any_talk_of_a_merge_method_in_the_body_asks_the_owner_whatever_is_proposed(line):
-    r = approve(body=line)
-    assert r["required_method"] is None
+def test_a_condition_in_the_trailer_always_goes_to_the_owner():
+    r = approve(", on condition that the owner signs off", end=trailer(conditions="the owner signs off on the licence"))
+    assert r["conditions"] == "the owner signs off on the licence"
     for method in ("squash", "merge", "rebase"):
-        assert "code does not interpret" in pause(r, method)
+        assert "code cannot check the condition" in pause(r, method)
 
 
-def test_method_talk_under_ran_is_what_the_reviewer_did_not_a_requirement():
-    r = approve(rest=CLEAN.replace("- the tests", "- squashed locally, rebased on main, and ran the tests"))
-    assert pause(r) == ""
-
-
-def test_a_body_that_agrees_with_the_verdict_adds_no_doubt_and_one_that_hedges_does():
-    agree = approve(", on condition of a squash merge", "Squash merge is how this lands.")
-    assert agree["required_method"] == "squash" and pause(agree) == ""
-    for hedge in ("The approval does not cover a squash.",
-                  "No other method is acceptable: the approval is for a squash merge.",
-                  "A rebase merge would also be fine."):
-        r = approve(", on condition of a squash merge", hedge)
-        assert pause(r), hedge
-
-
-def test_method_requirement_in_the_body_is_never_required_and_always_asks():
-    body = ('**Agent review (round 3): APPROVE**\n\nHead reviewed: `2884241`\n\n'
-            '**Merge with "Create a merge commit", not squash and not rebase-merge.** The approval is for that method.\n\n'
-            '## OWNER DECISIONS\n\n- **Merge method: "Create a merge commit" is required.** Only a merge commit keeps the ids reachable. A squash would not.\n')
-    r = parse_review(body)
-    assert r["required_method"] is None and "merge, rebase, squash" in r["method_doubt"]
-    assert pause(r, "merge") and pause(r, "squash")
-
-
-@pytest.mark.parametrize("text", [
-    "**Agent review (round 2): APPROVE, on condition of a squash merge\nand only once the owner has signed off on the licence change**\n\nHead reviewed: `e507c7f`\n",
-    "**Agent review (round 2): APPROVE**\n\nHead reviewed: `e507c7f`\n\nCondition on the approval: the owner must sign off on the licence change before this merges.\n",
-    "**Agent review (round 2): APPROVE**\n\nHead reviewed: `e507c7f`\n\nDo not merge until the security team has looked.\n",
-    "**Agent review (round 2): APPROVE**\n\nHead reviewed: `e507c7f`\n\nThis approval assumes the migration has been run.\n",
-    "**Agent review (round 2): APPROVE**\n\nHead reviewed: `e507c7f`\n\nCollapsing the commits would orphan the records, and I do not approve that.\n",
+@pytest.mark.parametrize("body", [
+    "",
+    "The branch will merge with main cleanly after the rebase the fixer did.",
+    '**Merge with "Create a merge commit", not squash and not rebase-merge.** The approval is for that method.',
+    "Condition on the approval: the owner must sign off on the licence change before this merges.",
+    "Please land this as a merge\ncommit so that the cited commit ids stay reachable.",
+    "Do **not** merge this until the owner has signed the CLA waiver.",
+    "## Merge method: merge commit only, do not squash\n\nSee above.",
 ])
-def test_a_condition_off_the_verdict_line_still_asks_the_owner(text):
-    assert pause(parse_review(text))
+def test_an_approval_without_a_trailer_goes_to_the_owner_whatever_its_prose_says(body):
+    r = approve(body=body, end="")
+    assert r["verdict"] == "APPROVE" and r["trailer"] is False and r["required_method"] is None
+    for method in ("squash", "merge", "rebase"):
+        assert "no machine-readable trailer" in pause(r, method)
 
 
-def test_a_head_line_in_the_verdict_paragraph_is_not_a_condition():
-    r = parse_review("**Agent review (round 2): APPROVE**\nHead reviewed: `e507c7f`\n\n" + CLEAN)
-    assert (r["verdict"], r["head"], r["conditions"]) == ("APPROVE", "e507c7f", "") and pause(r) == ""
+def test_the_first_line_of_an_old_format_review_is_kept_as_prose_only():
+    for line in ("**Agent review (round 2): APPROVE, on condition of a squash merge**",
+                 "**Agent review (round 3): APPROVE**, on condition that it is squash-merged with the reviewed message.",
+                 "**Agent review (round 4): APPROVE** (on condition of a squash merge with the commit message below)"):
+        r = parse_review(line + "\n\nHead reviewed: `e507c7f`\n")
+        assert r["verdict"] == "APPROVE" and "condition" in r["conditions"]
+        assert r["required_method"] is None and pause(r, "squash")
+
+
+@pytest.mark.parametrize("end", [
+    trailer(verdict="REQUEST_CHANGES"),                      # disagrees with the first line
+    trailer(head="0000000"),                                 # disagrees with the head line
+    trailer(blocking="1"),                                   # approves with a blocker open
+    trailer(method="fast-forward"),                          # not a method
+    trailer(head="e507c7"),                                  # too short to be a head
+    trailer().replace("conditions: none\n", ""),             # a key is missing
+    trailer().replace("blocking: 0\n", "blocking: 0\nnote: x\n"),   # an unknown key
+    trailer().replace("blocking: 0\n", "blocking: 0\nblocking: 0\n"),  # a key twice
+    trailer().replace("conditions: none", "conditions:"),    # an empty value
+    trailer() + "\nP.S. merge commit only, please.\n",        # not the last thing in the document
+    trailer() + trailer(method="merge"),                     # two trailers
+    trailer().replace("<!-- conductor", "<!--conductor"),    # a near miss must not pass as "no trailer"
+    trailer().replace("<!-- conductor", "<!-- Conductor trailer"),
+    trailer().replace("-->", ""),                            # never closed
+    trailer().replace("verdict: APPROVE", "Verdict: APPROVE"),
+])
+def test_a_trailer_that_is_malformed_or_contradicts_the_review_makes_it_unreadable(end):
+    r = approve(end=end)
+    assert r["verdict"] == "UNPARSED" and r["head"] == ""
+
+
+def test_a_first_line_condition_the_trailer_does_not_carry_makes_the_review_unreadable():
+    assert approve(", on condition of a squash merge")["verdict"] == "UNPARSED"
+    assert approve(", on condition of a squash merge", end=trailer(method="squash"))["verdict"] == "APPROVE"
+    assert approve(", on condition that legal agrees", end=trailer(conditions="legal agrees"))["verdict"] == "APPROVE"
+
+
+def test_trailer_fields():
+    assert read_trailer("no trailer here") == ("absent", {})
+    state, got = read_trailer(trailer(head="ABC1234DEF", method="rebase", conditions="None"))
+    assert state == "ok" and got == {"verdict": "APPROVE", "head": "abc1234def", "required_method": "rebase",
+                                     "conditions": "", "blocking": 0}
+    rc = parse_review("**Agent review (round 1): REQUEST_CHANGES**\n\nHead reviewed: `abc1234`\n\n## BLOCKING\n\n1. A bug.\n\n"
+                      + trailer(verdict="REQUEST_CHANGES", head="abc1234", blocking="1"))
+    assert (rc["verdict"], rc["head"], rc["trailer"], rc["blocking"]) == ("REQUEST_CHANGES", "abc1234", True, ["A bug."])
+
+
+def test_the_head_can_come_from_the_trailer_alone_and_the_longer_form_is_kept():
+    only = parse_review("**Agent review (round 1): APPROVE**\n\nLooks right.\n\n" + trailer(head="abc1234def5"))
+    assert only["verdict"] == "APPROVE" and only["head"] == "abc1234def5"
+    both = parse_review("**Agent review (round 1): APPROVE**\n\nHead reviewed: `abc1234def5678`\n\n" + trailer(head="abc1234"))
+    assert both["head"] == "abc1234def5678"
 
 
 def test_the_verdict_is_read_from_the_first_line_or_not_at_all():
@@ -194,100 +195,96 @@ def test_the_verdict_is_read_from_the_first_line_or_not_at_all():
     assert parse_review("Agent review (round 1): APPROVED-ISH")["verdict"] == "UNPARSED"
     assert parse_review("**Agent review (round 1): APPROVE NOT GIVEN**\n\nHead reviewed: `abc1234`")["verdict"] == "UNPARSED"
     assert parse_review("**Agent review (round 1): APPROVE... no: request changes**")["verdict"] == "UNPARSED"
+    assert parse_review("LGTM, ship it")["verdict"] == "UNPARSED"
 
 
 def test_the_head_is_one_unambiguous_sha_or_nothing():
-    assert approve()["head"] == "e507c7f"
-    upper = parse_review("**Agent review (round 1): APPROVE**\n\nHead reviewed: `ABC1234DEF`\n")
-    assert upper["head"] == "abc1234def"
-    short = parse_review("**Agent review (round 1): APPROVE**\n\nHead reviewed: `abc123`\n")
-    assert short["head"] == ""
-    two = parse_review("**Agent review (round 1): APPROVE**\n\nHead reviewed: `abc1234`\n\nHead reviewed: `def5678`\n")
-    assert two["head"] == ""
-    assert parse_review("**Agent review (round 1): APPROVE**\n\nLooks good.\n")["head"] == ""
+    old = lambda body: parse_review("**Agent review (round 1): APPROVE**\n\n" + body)
+    assert old("Head reviewed: `ABC1234DEF`\n")["head"] == "abc1234def"
+    assert old("**Head reviewed:** `abc1234def`\n")["head"] == "abc1234def"
+    assert old("Head reviewed: `abc123`\n")["head"] == ""
+    assert old("Looks good.\n")["head"] == ""
+    two = old("Head reviewed: `abc1234`\n\nHead reviewed: `def5678`\n")
+    assert two["verdict"] == "UNPARSED"
 
 
-def test_blocking_items_under_none_are_notes_on_what_was_retested():
-    done = approve(rest="## BLOCKING\n\nNone. The round 1 items are resolved:\n\n1. The retry loop.\n2. The changelog.\n")
-    assert done["blocking"] == [] and pause(done) == ""
-    assert approve(rest="## BLOCKING\n\n**None.**\n")["blocking"] == []
-    live = approve(rest="## BLOCKING\n\n1. Still broken.\n")
-    assert live["blocking"] == ["Still broken."] and "not plainly empty" in pause(live)
-
-
-@pytest.mark.parametrize("section", [
-    "## BLOCKING\n\nNone of the round-1 items were fixed:\n\n1. The retry loop.\n",
-    "## BLOCKING\n\nNone new. Still open from round 1:\n\n- The retry loop.\n",
-    "## Blocking issues\n\n1. The retry loop.\n",
-    "## BLOCKING:\n\n1. The retry loop.\n",
-    "## BLOCKING (1)\n\n1. The retry loop.\n",
-    "### BLOCKING\n\n1. The retry loop.\n",
-    "**BLOCKING**\n\n1. The retry loop.\n",
-    "## BLOCKING\n\n1) The retry loop.\n",
-    "## BLOCKING\n\n+ The retry loop.\n",
-    "## BLOCKING\n\n   - The retry loop.\n",
-    "## BLOCKING\n\nThe retry loop never backs off, and that has to change.\n",
-    "## BLOCKING\n\n### 1. The retry loop\n\nIt never backs off.\n",
-    "## BLOCKING\n\nNone.\n\n## NON-BLOCKING\n\nNone.\n\n## BLOCKING\n\n1. Found late: the retry loop.\n",
+@pytest.mark.parametrize("line, order", [
+    ("Order constraint: atlas #1 only after cedar #39.", [["cedar#39", "atlas#1"]]),
+    ("Order constraints: cedar #39 -> elm #2", [["cedar#39", "elm#2"]]),
+    ("**Order constraint:** cedar #39, then elm #2.", [["cedar#39", "elm#2"]]),
+    ("1. Order constraint: cedar #39, then elm #2.", [["cedar#39", "elm#2"]]),
+    ("- `Order constraint`: cedar #39, then elm #2.", [["cedar#39", "elm#2"]]),
 ])
-def test_a_blocking_section_that_is_not_plainly_empty_asks_the_owner(section):
-    r = approve(rest=section)
-    assert r["blocking"] and "not plainly empty" in pause(r)
-
-
-@pytest.mark.parametrize("line, order, unread", [
-    ("Order constraint: atlas #1 only after cedar #39.", [["cedar#39", "atlas#1"]], 0),
-    ("Order constraints: cedar #39 -> elm #2", [["cedar#39", "elm#2"]], 0),
-    ("**Order constraint:** cedar #39, then elm #2.", [["cedar#39", "elm#2"]], 0),
-    ("Order constraint: PR #39 in cedar, then elm PR #2", [], 1),
-    ("Order constraint: cedar #39 unless elm #2 is urgent", [], 1),
-    ("Order constraint: see the planning doc", [], 1),
-])
-def test_order_lines_are_read_in_the_right_direction_or_kept_as_unread(line, order, unread):
+def test_order_lines_in_the_two_forms_are_read_in_the_right_direction(line, order):
     policy, _ = parse_ledger(line + "\n")
-    assert policy.order == order and len(policy.unread) == unread
-
-
-def test_convention_lines_that_cannot_be_read_are_kept_as_unread():
-    policy, _ = parse_ledger("**Merge conventions:** automerge squash; atlas and birch rebase; cedar whatever works; search-and-replace squash.\n")
-    assert policy.merge_conventions == {"automerge": "squash", "atlas": "rebase", "birch": "rebase",
-                                        "search-and-replace": "squash"}
-    assert policy.unread == ["merge convention: cedar whatever works"]
-    listed, _ = parse_ledger("Merge conventions:\n- atlas squash\n")
-    assert listed.merge_conventions == {} and len(listed.unread) == 1
-    for negated in ("atlas, never squash", "atlas and never rebase", "atlas not squash"):
-        policy, _ = parse_ledger(f"Merge conventions: {negated}\n")
-        assert policy.merge_conventions == {} and len(policy.unread) == 1, negated
+    assert policy.order == order and policy.unread == []
 
 
 @pytest.mark.parametrize("line", [
-    "Merge order: cedar #39, then elm #2.", "Order: cedar #39, then elm #2.", "Ordering: cedar #39 first.",
-    "Order constraint (hard): cedar #39, then elm #2.", "Merge conventions (per repo): atlas squash.",
+    "Order constraint: PR #39 in cedar, then elm PR #2",
+    "Order constraint: cedar #39 unless elm #2 is urgent",
+    "Order constraint: see the planning doc",
+    "Order constraint - cedar #39, then elm #2",
+    "Merge order: cedar #39, then elm #2.",
+    "Merging order: cedar #39, then elm #2.",
+    "Order: cedar #39, then elm #2.",
+    "Ordering: cedar #39 first.",
+    "Order constraint (hard): cedar #39, then elm #2.",
+    "Hard order constraint: cedar #39, then elm #2.",
+    "The order constraint: cedar #39, then elm #2.",
+    "Constraint: cedar #7 must merge before atlas #5",
+    "cedar #7 has to go in before atlas #5.",
+    "## Order constraints",
+    "**Order constraints**",
+    "| Order constraint | cedar #39, then elm #2 |",
+    "Merge conventions (per repo): atlas squash.",
+    "Merge conventions:",
+    "Merge conventions: atlas squash; cedar whatever works.",
+    "Merge conventions: atlas, never squash",
+    "Merge conventions: atlas, usually squash",
+    "Merge conventions: atlas squash; atlas rebase",
     "**Merge method**: squash everywhere.",
+    "Conventions: squash for atlas.",
 ])
-def test_a_policy_looking_line_in_a_form_that_is_not_read_is_kept_as_unread(line):
+def test_anything_else_that_looks_like_merge_policy_is_kept_as_unread(line):
     policy, _ = parse_ledger(line + "\n")
-    assert policy.order == [] and policy.merge_conventions == {} and len(policy.unread) == 1
+    assert policy.order == [] and policy.merge_conventions == {} and len(policy.unread) == 1, policy
 
 
-def test_an_explicit_none_is_not_an_unread_line():
-    policy, _ = parse_ledger("Order constraints: none\n")
-    assert policy.order == [] and policy.unread == []
+def test_ordinary_ledger_prose_is_not_mistaken_for_policy():
+    text = ("3. verdict posted on the PR; APPROVE and CI not failing: merge with the repo's convention; else back to 1\n"
+            "In order to resume, read the state table first.\n"
+            "Order constraints: none\n"
+            "| atlas #1 | a | merged 2026-01-15 | | before the tag |\n")
+    policy, rows = parse_ledger(text)
+    assert policy.unread == [] and policy.order == [] and len(rows) == 1
 
 
-def test_ledger_state_cells():
-    _, rows = parse_ledger("| atlas #1 | a | Merged 2026-01-15 after a rebase onto main |\n"
-                           "| atlas #2 | b | merged 2026-01-16 (Rebase, main 51634b3) |\n"
-                           "| atlas #3 | c | merged (rebase conflict fixed by hand; squash) |\n"
-                           "  | atlas #4 | d | **merged** 2026-01-16 |\n"
-                           "| atlas #5 | e | merged, then reverted |\n")
-    assert [(r["state"], r["merged_method"]) for r in rows] == [
-        ("merged", None), ("merged", "rebase"), ("merged", None), ("merged", None), ("open", None)]
+def test_conventions_are_all_or_nothing_and_names_keep_their_hyphens():
+    policy, _ = parse_ledger("**Merge conventions:** automerge squash; atlas and birch rebase; search-and-replace squash.\n")
+    assert policy.merge_conventions == {"automerge": "squash", "atlas": "rebase", "birch": "rebase",
+                                        "search-and-replace": "squash"}
+    assert policy.unread == []
 
 
-def test_unparseable_review_is_not_an_approval():
-    r = parse_review("LGTM, ship it")
-    assert r["verdict"] == "UNPARSED"
+def test_ledger_state_cells_are_merged_only_when_they_plainly_say_so():
+    cells = [
+        ("merged 2026-01-16 (Rebase, main 51634b3)", "merged", "rebase"),
+        ("**merged** 2026-01-16", "merged", None),
+        ("merged (squash)", "merged", "squash"),
+        ("Merged 2026-01-15 after a rebase onto main", "open", None),
+        ("merged (rebase conflict fixed by hand; squash)", "merged", None),
+        ("merged (rebase conflict fixed by hand)", "merged", None),
+        ("merged (squash was refused by the forge; done by hand)", "merged", None),
+        ("merged, then reverted", "open", None),
+        ("merged (squash) then backed out", "open", None),
+        ("merged locally, not pushed", "open", None),
+        ("merged into staging only", "open", None),
+    ]
+    text = "".join(f"  | [atlas #{i}](https://example.test/{i}) | b | {c} |\n" for i, (c, _, _) in enumerate(cells, 1))
+    _, rows = parse_ledger(text)
+    assert [(r["state_text"].replace("**", ""), r["state"], r["merged_method"]) for r in rows] == [
+        (c.replace("**", ""), s, m) for c, s, m in cells]
 
 
 def test_load_reviews(tmp_path):
