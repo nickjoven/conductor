@@ -360,10 +360,11 @@ class GhWorld:
         out = {k: v for k, v in self._open().items() if self.in_scope(k)}
         changed = [k for k in sorted(out) if k not in self.tracked]
         self.tracked.extend(changed)
+        outside = lambda key: {} if self.in_scope(key) else {"outside": True}  # noqa: E731
         for key in self.tracked:
             if key not in out:
                 try:
-                    out[key] = self._view(key)
+                    out[key] = {**self._view(key), **outside(key)}
                 except RuntimeError:
                     pass
         if self.on_snapshot:
@@ -373,7 +374,7 @@ class GhWorld:
         for key in self.watched:
             if key not in out:
                 try:
-                    out[key] = {**self._view(key), **({} if self.in_scope(key) else {"outside": True})}
+                    out[key] = {**self._view(key), **outside(key)}
                 except RuntimeError:
                     pass
         if changed:

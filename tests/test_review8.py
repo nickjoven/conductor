@@ -382,7 +382,7 @@ def test_a_process_id_that_has_passed_to_another_process_does_not_wedge_the_run(
     assert "what it did is unknown" in got["handback"]
     (r.tmp / "journal.json").write_text(json.dumps({"applied": {}, "events": [], "tracked": ["atlas#3"], "inflight": {
         "4:c": {"role": "fixer", "pr": "atlas#3", "pid": me, "at": 0, "head": "x"}}}))  # no start time on record
-    with pytest.raises(RuntimeError, match="remove this entry from `inflight`"):
+    with pytest.raises(RuntimeError, match="set that entry's `pid` to 0"):
         r.world(fixer_cmd="true").fix("atlas#3", "x", op="4:c")
 
 

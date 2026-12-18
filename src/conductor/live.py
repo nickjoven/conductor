@@ -89,24 +89,35 @@ class NotStarted(RuntimeError):
     """The worker command never ran, so there is nothing of its to account for."""
 
 
+# The worker's shell waits for one line from the conductor before it runs the command, and gives up if the
+# conductor goes away first. So a command never starts running before the journal names its process.
+GATE = 'IFS= read -r _ || exit 125; exec </dev/null; exec /bin/sh -c "$1"'
+NEVER_RAN = 125
+
+
 def run_worker(command: str, env: dict[str, str], timeout: float,
                started: Callable[[int], None] | None = None) -> tuple[int, str, str]:
     """Run one worker command through the shell. (exit code, stdout, stderr).
 
-    `started` is told the process id as soon as there is one. The worker
-    gets a process group of its own, and if this call ends any other way
-    than by the worker finishing (the time limit, Ctrl-C) the whole group is
-    stopped first, so nothing is left working with nobody watching."""
+    `started` is told the process id before the command is let run: the
+    process exists and waits until `started` has returned. If the conductor
+    dies in between, the command never runs. The worker gets a process group
+    of its own, and if this call ends any other way than by the worker
+    finishing (the time limit, Ctrl-C) the whole group is stopped first, so
+    nothing is left working with nobody watching."""
     role = env.get("CONDUCTOR_ROLE", "worker")
     try:
-        proc = subprocess.Popen(command, shell=True, env={**os.environ, **env}, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
-                                errors="replace", start_new_session=True)
+        proc = subprocess.Popen(["/bin/sh", "-c", GATE, "conductor-worker", command], env={**os.environ, **env},
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                encoding="utf-8", errors="replace", start_new_session=True)
     except (OSError, ValueError) as e:
         raise NotStarted(f"the {role} command could not be started: {e}") from e
     try:
         if started:
             started(proc.pid)
+        gate, proc.stdin = proc.stdin, None
+        gate.write("go\n")
+        gate.close()
         out, err = proc.communicate(timeout=timeout)
     except BaseException as e:
         _stop(proc)
@@ -122,6 +133,12 @@ def _stop(proc: "subprocess.Popen[str]") -> None:
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        if proc.stdin:
+            proc.stdin.close()
+            proc.stdin = None
+    except OSError:
         pass
     try:
         proc.communicate(timeout=5)
@@ -323,31 +340,40 @@ class LiveWorld(GhWorld):
 
     def _lost(self, op: str) -> dict[str, Any] | None:
         """The record of a worker that was sent for this op and never
-        reported: the conductor died or was interrupted while it was out, or
-        it ran past its time limit. Raises while that worker is still
-        running."""
+        reported: the conductor died or was interrupted while it was out, it
+        ran past its time limit, or it was killed. Raises while that worker
+        is still running.
+
+        The record stays in the journal. It goes only in the write that
+        keeps this op's result (`_done`), or when a new worker for the op is
+        recorded in its place, so a failure between here and there cannot
+        make the op look as if no worker had ever been sent."""
         mark = self.inflight.get(op)
         if mark is None:
             return None
         pid = mark.get("pid", 0)
+        # No process id on record means the command never ran: its shell waits for the conductor to journal
+        # the id before it starts (see GATE), and gives up if the conductor is gone.
         if alive(pid, mark.get("born", "")):
             raise RuntimeError(
                 f"the {mark['role']} sent to {mark['pr']} is still running (process {pid}); wait for it to "
                 "finish, then continue the run"
-                + ("" if mark.get("born") else f". If process {pid} is not that worker, remove this entry from "
-                                               f"`inflight` in {self.journal}"))
-        del self.inflight[op]
-        self._record("worker_lost", mark["pr"], op=op, role=mark["role"], pid=pid)
-        self._save()
+                + ("" if mark.get("born") else f". If process {pid} is not that worker, set that entry's `pid` to 0 "
+                                               f"under `inflight` in {self.journal}, and the run will take the "
+                                               "worker as cut off"))
+        if not mark.get("lost"):
+            mark["lost"] = True
+            self._record("worker_lost", mark["pr"], op=op, role=mark["role"], pid=pid)
+            self._save()
         return mark
 
     def _dispatch(self, op: str, role: str, key: str, command: str, env: dict[str, str],
                   **facts: Any) -> tuple[int, str, str]:
         """Run a worker, journalled as out from before its command starts
         until its result is journalled (`_done`) or it has plainly reported a
-        failure (`_reported`). Any other way out of here, a time limit or
-        Ctrl-C or the conductor dying, leaves the record in place, because
-        what the worker did is then not known."""
+        failure (`_reported`). Any other way out of here leaves the record in
+        place, because what the worker did is then not known: a time limit,
+        Ctrl-C, the conductor dying, or the worker being killed by a signal."""
         mark = {"role": role, "pr": key, "pid": 0, "born": "", "at": round(time.time()), **facts}
         self.inflight[op] = mark
         self._save()
@@ -356,10 +382,17 @@ class LiveWorld(GhWorld):
             mark.update(pid=pid, born=born(pid))
             self._save()
         try:
-            return self.worker(command, env, self.worker_timeout, started)
+            code, out, err = self.worker(command, env, self.worker_timeout, started)
         except NotStarted:
             self._reported(op)
             raise
+        if code == NEVER_RAN and not out and not err:  # the gate gave up: the command did not run at all
+            self._reported(op)
+            raise RuntimeError(f"the {role} command for {key} was not started")
+        if code < 0 or code > 128:  # killed by a signal, itself or (as the shell reports it) something it ran
+            raise RuntimeError(f"the {role} command for {key} was killed (exit {code}). What it did before that "
+                               "is not known")
+        return code, out, err
 
     def _reported(self, op: str) -> None:
         """The worker for this op is accounted for and is no longer out."""
@@ -405,6 +438,8 @@ class LiveWorld(GhWorld):
         self.events.append({"n": len(self.events) + 1, "kind": kind, "pr": key, "at": round(time.time()), **facts})
 
     def _done(self, op: str, kind: str, key: str, result: Any, **facts: Any) -> Any:
+        """Keep the result of an op. One write holds the result and drops the
+        record of a worker being out for it."""
         self._record(kind, key, op=op, **facts)
         self.applied[op] = result
         self.inflight.pop(op, None)  # in the same write as the result, so it is never out and done at once

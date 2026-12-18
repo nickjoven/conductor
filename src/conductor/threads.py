@@ -93,13 +93,13 @@ def hold(sd: Path, thread: str):
                 if attempt == LOCK_TRIES - 1:
                     raise Busy(f"thread {thread} is being run by another process; wait for it to pause or "
                                "finish") from e
-                time.sleep(0.01)
+                time.sleep(0.005)
         yield
     finally:
         os.close(fd)  # closing releases the lock
 
 
-LOCK_TRIES = 30
+LOCK_TRIES = 200  # about a second, before a run is taken to be in another driver's hands
 
 
 def running(sd: Path, thread: str) -> bool:
