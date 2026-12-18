@@ -31,6 +31,7 @@ from .ledger import (BAD_BLOCK, BARE_KEY_RE, BLOCK_CLOSE, HEAD_RE, MAX_LINE, NO_
 from .models import METHODS, Policy, new_pr, pr_key, same_sha
 
 LEVELS = ("ok", "pause", "blocked", "unreadable")
+FULL_SHA = 40
 TRAILER_FORM = ("<!-- conductor\nverdict: APPROVE | REQUEST_CHANGES\nhead: <the commit id reviewed>\n"
                 "merge-method: any | squash | merge | rebase\nconditions: none | <one line>\n"
                 "blocking: <how many blocking items>\n-->")
@@ -40,6 +41,8 @@ def make_trailer(verdict: str, head: str, method: str = "any", conditions: str =
     """A trailer in the one form the parser takes. Raises ValueError on a
     value the parser would refuse."""
     conditions = " ".join((conditions or "none").split()) or "none"
+    if conditions.strip(" .").lower() in ("none", "n/a", "na", "no", "nothing", ""):
+        conditions = "none"  # the parser takes only the bare word as "no conditions"
     text = (f"{TRAILER_OPEN}\nverdict: {verdict}\nhead: {head}\nmerge-method: {method}\n"
             f"conditions: {conditions}\nblocking: {blocking}\n{BLOCK_CLOSE}\n")
     state, fields = read_trailer("review\n\n" + text)
@@ -51,13 +54,16 @@ def make_trailer(verdict: str, head: str, method: str = "any", conditions: str =
     return text
 
 
-def append_trailer(review: str, trailer: str) -> str:
+def append_trailer(review: str, trailer: str, *, name: str = "") -> str:
     """The review with the trailer at its end. Raises ValueError if the
-    result would not read as intended, with the reasons."""
+    result would not read as intended, with the reasons. `name` is the
+    review's file name, whose round the text must agree with. The review's
+    own line ends are kept."""
     if read_trailer(review)[0] != "absent":
         raise ValueError("the review already carries a trailer, or something shaped like one; fix that first")
-    text = review.rstrip() + "\n\n" + trailer
-    found = lint_review(text)
+    eol = "\r\n" if "\r\n" in review else "\n"
+    text = review.rstrip() + eol * 2 + trailer.replace("\n", eol)
+    found = lint_review(text, name=name)
     if found["level"] == "unreadable" or not found["trailer"]:
         raise ValueError("with this trailer the review would not be read: " + "; ".join(found["problems"]))
     return text
@@ -92,9 +98,11 @@ def lint_review(text: str, *, name: str = "") -> dict[str, Any]:
             out["notes"].append("no trailer; a request for changes is read without one")
         return out
     # An approval. Ask the real guards what a merge resting on it would meet, with everything else in order:
-    # the PR open at the reviewed head, checks passing, a convention recorded, a readable policy.
+    # the PR open at the reviewed head, checks passing, a convention recorded, a readable policy. The PR's
+    # head is a full commit id, as on a forge, so a review that names its head by a prefix is seen as one.
     repo, key = "repo", pr_key("repo", 1)
-    pr = {**new_pr(key, {"repo": repo, "number": 1, "head": rec["head"], "ci": "passing"}), "reviews": [rec]}
+    full = rec["head"] + "0" * (FULL_SHA - len(rec["head"])) if rec["head"] else ""
+    pr = {**new_pr(key, {"repo": repo, "number": 1, "head": full, "ci": "passing"}), "reviews": [rec]}
     policy = Policy(merge_conventions={repo: "squash"})
     method = rec["required_method"] or "squash"
     args = {"pr": key, "method": method, "conditions_addressed": "(addressed)"}
@@ -105,6 +113,12 @@ def lint_review(text: str, *, name: str = "") -> dict[str, Any]:
     owner = guards.ask_owner("merge_pr", args, {key: pr}, policy)
     how = f"by {rec['required_method']}" if rec["required_method"] else "by the repo's recorded convention"
     if owner:
+        if len(rec["head"]) < FULL_SHA:  # say it in the review's own terms, not with the stand-in head
+            owner = re.sub(r"the review names the commit it judged by a short id \([0-9a-f]+\), which another commit "
+                           r"could share; the head that would be merged is [0-9a-f]+",
+                           f"the review names the commit it judged by a short id ({rec['head']}, {len(rec['head'])} "
+                           f"of {FULL_SHA} digits), which another commit could share. Name the full commit id",
+                           owner)
         out.update(level="pause", effect=f"Approves {rec['head'][:12]}. A merge resting on it pauses for the "
                                          f"owner: {owner}.")
         if not rec["trailer"]:
@@ -284,7 +298,9 @@ def _policy_problems(lines: list[str]) -> list[str]:
 
 def lint_path(path: Path, *, as_ledger: bool | None = None) -> list[dict[str, Any]]:
     """Lint a review file, a ledger file, or a pipeline directory holding
-    `LEDGER.md` and `reviews/`."""
+    `LEDGER.md` and `reviews/`. A single file is a ledger only if it is named
+    `LEDGER` (any case, any extension). Anything else is read as a review,
+    unless `as_ledger` says otherwise."""
     if path.is_dir():
         out = []
         if (path / "LEDGER.md").is_file():
@@ -295,7 +311,9 @@ def lint_path(path: Path, *, as_ledger: bool | None = None) -> list[dict[str, An
         return out
     text = path.read_text()
     if as_ledger is None:
-        as_ledger = "ledger" in path.name.lower() or POLICY_OPEN in text
+        # By name only, and a file named like a review is a review whatever else its name or text contains:
+        # reading a review as a ledger would report on a policy block and never look at the verdict.
+        as_ledger = not REVIEW_FILE_RE.match(path.name) and path.stem.lower() == "ledger"
     return [lint_ledger(text, name=path.name) if as_ledger else lint_review(text, name=path.name)]
 
 

@@ -22,6 +22,7 @@ class Policy:
     max_rounds: int = 4  # review rounds before the owner must be asked
     owner_approves_merges: bool = False
     block_on_pending_ci: bool = True
+    require_checks: bool = False  # a head with no checks at all is not mergeable (a live forge just after a push)
     max_steps: int = 40
     # Why code cannot vouch for the policy it read from a ledger. While any
     # reason is present, no merge runs without the owner.
@@ -86,6 +87,14 @@ def same_sha(a: str, b: str) -> bool:
     a, b = (a or "").lower(), (b or "").lower()
     n = min(len(a), len(b))
     return n >= 7 and a[:n] == b[:n]
+
+
+def names_exactly(reviewed: str, head: str) -> bool:
+    """The review names the head in full, not by a prefix another commit
+    could share. A short id is good enough to say a review is stale. It is
+    not good enough to merge on without someone looking: a 7-digit prefix
+    can be matched on purpose by whoever pushes to the branch."""
+    return bool(reviewed) and reviewed.lower() == (head or "").lower()
 
 
 def reviewed_head(review: dict[str, Any]) -> str:

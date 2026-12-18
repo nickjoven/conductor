@@ -12,15 +12,16 @@ Two outcomes besides "go ahead":
 - `ask_owner` sends a merge to the owner when it rests on something code
   cannot settle: an approval with no machine-readable trailer, a condition
   the trailer states, a method neither the trailer nor a recorded convention
-  covers, a ledger line that could not be read.
+  covers, a ledger line that could not be read, a head the review names only
+  by a short id.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from .models import (METHODS, TERMINAL, Policy, cap_for, fixer_ids, latest_review, reviewed_head, rounds_used,
-                     same_sha, was_declined)
+from .models import (METHODS, TERMINAL, Policy, cap_for, fixer_ids, latest_review, names_exactly, reviewed_head,
+                     rounds_used, same_sha, was_declined)
 
 ARGS = {
     "dispatch_fixer": ("pr", "instructions"),
@@ -106,6 +107,8 @@ def _merge(pr: dict, args: dict, prs: dict[str, dict], policy: Policy) -> list[s
             why.append("ci-pending: checks have not finished; wait")
     elif pr["ci"] not in CI_KNOWN_GOOD:
         why.append(f"ci-unknown: the state of the checks ({pr['ci']!r}) could not be read")
+    elif pr["ci"] == "none" and policy.require_checks:
+        why.append("ci-none: no checks have reported on the head yet, and this run requires them; wait")
     for k in policy.predecessors(pr["key"]):
         if k not in prs:
             why.append(f"order: must merge after {k}, and nothing shows that {k} is merged")
@@ -185,6 +188,9 @@ def ask_owner(name: str, args: dict[str, Any], prs: dict[str, dict], policy: Pol
                    "method it requires or whether it is conditional")
     elif review.get("conditions"):
         why.append(f"the approval is conditional, and code cannot check the condition: {review['conditions']!r}")
+    if review.get("head") and pr["head"] and not names_exactly(review["head"], pr["head"]):
+        why.append(f"the review names the commit it judged by a short id ({review['head']}), which another commit "
+                   f"could share; the head that would be merged is {pr['head']}")
     if review.get("trailer") and not review.get("head_line", True):
         why.append("only the review's trailer names the head it judged, and no head line in the review confirms it")
     if review.get("required_method") != method:

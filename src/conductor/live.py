@@ -36,8 +36,19 @@ fixer that needs an owner decision exits 3, or starts its hand-back with
 `BLOCKED`. Any other non-zero exit is a failed dispatch: the run stops with
 an error and can be resumed, and nothing is recorded as a review or a fix.
 
-Every mutating call is journalled under its `op` id before it returns, so a
-run resumed after a crash does not merge or dispatch twice.
+Every mutating call is journalled under its `op` id before it returns, and a
+merge first asks the forge whether the pull request is already merged, so a
+run resumed after a crash never merges twice.
+
+Workers are different, because the conductor cannot undo or inspect what a
+worker did. A dispatch is journalled as started, with the worker's process
+id, before the command runs. If the conductor dies while a worker is out:
+
+- while that worker is still running, a resumed run refuses to go on;
+- a reviewer whose outcome was lost is sent again (a review changes nothing);
+- a fixer whose outcome was lost is NOT sent again. The conductor reports
+  that its outcome is unknown, gives the head before and now, and carries on
+  from what the forge shows.
 """
 
 from __future__ import annotations
@@ -45,11 +56,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
 from typing import Any, Callable
 
+from .ledger import REPO
 from .models import pr_key
 from .world import GhWorld, ci_status
 
@@ -57,22 +70,51 @@ BLOCKED_EXIT = 3
 VIEW_FIELDS = "number,state,headRefName,headRefOid,statusCheckRollup,title"
 
 
-def run_worker(command: str, env: dict[str, str], timeout: float) -> tuple[int, str, str]:
-    """Run one worker command through the shell. (exit code, stdout, stderr)."""
+MAX_ENV = 100_000  # characters; one environment value larger than this cannot be passed to a process
+
+
+def clean_env(value: str) -> str:
+    """Text from a model or a PR, made safe to carry in an environment
+    variable: no NUL (which no process can receive) and a bounded length."""
+    return value.replace("\x00", "")[:MAX_ENV]
+
+
+def run_worker(command: str, env: dict[str, str], timeout: float,
+               started: Callable[[int], None] | None = None) -> tuple[int, str, str]:
+    """Run one worker command through the shell. (exit code, stdout, stderr).
+    `started` is told the process id as soon as there is one."""
+    role = env.get("CONDUCTOR_ROLE", "worker")
     try:
-        proc = subprocess.run(command, shell=True, env={**os.environ, **env}, capture_output=True,
-                              text=True, timeout=timeout)
+        proc = subprocess.Popen(command, shell=True, env={**os.environ, **env}, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"the {role} command could not be started: {e}") from e
+    if started:
+        started(proc.pid)
+    try:
+        out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired as e:
-        raise RuntimeError(f"the {env.get('CONDUCTOR_ROLE', 'worker')} command did not finish within "
-                           f"{timeout:.0f}s") from e
-    return proc.returncode, proc.stdout, proc.stderr
+        proc.kill()
+        proc.communicate()
+        raise RuntimeError(f"the {role} command did not finish within {timeout:.0f}s") from e
+    return proc.returncode, out, err
+
+
+def alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 class LiveWorld(GhWorld):
     def __init__(self, owner: str, repos: list[str], *, pipeline_dir: Path | None = None,
                  journal: Path | None = None, reviewer_cmd: str = "", fixer_cmd: str = "",
                  wait_seconds: float = 60, worker_timeout: float = 3600, only: list[str] | None = None,
-                 runner: Any = None, worker: Callable[[str, dict[str, str], float], tuple[int, str, str]] = run_worker,
+                 runner: Any = None, worker: Callable[..., tuple[int, str, str]] = run_worker,
                  sleep: Callable[[float], None] = time.sleep):
         super().__init__(owner, repos, runner)
         self.pipeline_dir = Path(pipeline_dir) if pipeline_dir else None
@@ -84,9 +126,12 @@ class LiveWorld(GhWorld):
         self.applied: dict[str, Any] = {}  # op id -> result
         self.events: list[dict[str, Any]] = []  # what this run did, in order
         self.tracked: list[str] = []  # PR keys this run has seen open
+        self.watched: list[str] = []  # PR keys outside the run's scope that it must see but may not touch
+        self.inflight: dict[str, dict[str, Any]] = {}  # op id -> a worker that was started and has not reported
         if journal and journal.exists():
             saved = json.loads(journal.read_text())
             self.applied, self.events, self.tracked = saved["applied"], saved["events"], saved["tracked"]
+            self.watched, self.inflight = saved.get("watched", []), saved.get("inflight", {})
 
     @property
     def unavailable(self) -> dict[str, str]:
@@ -107,14 +152,23 @@ class LiveWorld(GhWorld):
         out = super().snapshot()
         if self.only:
             out = {k: v for k, v in out.items() if k in self.only}
-        for key in self.tracked:
+        for key in [*self.tracked, *self.watched]:
             if key not in out:
-                out[key] = self._view(key)
-        new = [k for k in out if k not in self.tracked]
+                try:
+                    out[key] = self._view(key)
+                except RuntimeError:
+                    pass  # no longer visible at all: left out, and the guards treat what they cannot see as unknown
+        new = [k for k in out if k not in self.tracked and k not in self.watched]
         if new:
             self.tracked.extend(sorted(new))
             self._save()
         return out
+
+    def watch(self, key: str) -> None:
+        """See this pull request in every snapshot without making it part of the run."""
+        if key not in self.watched and key not in self.tracked:
+            self.watched.append(key)
+            self._save()
 
     def _view(self, key: str) -> dict[str, Any]:
         repo, _, number = key.partition("#")
@@ -149,8 +203,9 @@ class LiveWorld(GhWorld):
             if now["head"] != expect_head:
                 return self._done(op, "merge_refused", key, {
                     "merged": False, "reason": f"{key} was merged by someone else at {now['head'][:12]}"})
-            return self._done(op, "merge", key, {"merged": True, "method": method}, head=expect_head,
-                              method=method, note="already merged when checked")
+            # Merged at the head that was to be merged: by this run just before a crash, or by someone else.
+            return self._done(op, "merge_found", key, {"merged": True, "method": "", "already": True},
+                              head=expect_head)
         repo, _, number = key.partition("#")
         try:
             self.runner(["pr", "merge", number, "--repo", f"{self.owner}/{repo}", f"--{method}",
@@ -185,11 +240,12 @@ class LiveWorld(GhWorld):
             return self.applied[op]
         if not self.reviewer_cmd:
             raise RuntimeError("no reviewer command is configured for this run")
+        self._lost(op)  # a reviewer whose outcome was lost changed nothing: it is simply sent again
         now = self._view(key)
         worker = self._worker_id("reviewer", op)
-        code, out, err = self.worker(self.reviewer_cmd, {
-            **self._env("reviewer", key, now), "CONDUCTOR_ROUND": str(round_no), "CONDUCTOR_FOCUS": focus,
-        }, self.worker_timeout)
+        code, out, err = self._dispatch(op, "reviewer", key, self.reviewer_cmd, {
+            **self._env("reviewer", key, now), "CONDUCTOR_ROUND": str(round_no), "CONDUCTOR_FOCUS": clean_env(focus),
+        })
         if code != 0 or not out.strip():
             raise RuntimeError(f"the reviewer command for {key} "
                                + (f"exited {code}" if code else "printed no review")
@@ -203,11 +259,22 @@ class LiveWorld(GhWorld):
             return self.applied[op]
         if not self.fixer_cmd:
             raise RuntimeError("no fixer command is configured for this run")
-        before = self._view(key)
         worker = self._worker_id("fixer", op)
-        code, out, err = self.worker(self.fixer_cmd, {
-            **self._env("fixer", key, before), "CONDUCTOR_INSTRUCTIONS": instructions,
-        }, self.worker_timeout)
+        lost = self._lost(op)
+        if lost:
+            # The conductor died while this fixer was out. It may have pushed. Sending another on top of it
+            # could push twice, so say what is known and let the run go on from what the forge shows.
+            now = self._view(key)
+            res = {"worker": worker, "head_before": lost.get("head", ""), "head_after": now["head"], "blocked": False,
+                   "handback": "(no hand-back: the conductor stopped while this fixer was working, so what it did "
+                               f"is unknown. The head was {lost.get('head', '?')[:12]} when it was sent and is "
+                               f"{now['head'][:12]} now.)"}
+            return self._done(op, "fix_unknown", key, res, worker=worker, head_before=lost.get("head", ""),
+                              head_after=now["head"])
+        before = self._view(key)
+        code, out, err = self._dispatch(op, "fixer", key, self.fixer_cmd, {
+            **self._env("fixer", key, before), "CONDUCTOR_INSTRUCTIONS": clean_env(instructions),
+        }, head=before["head"])
         blocked = code == BLOCKED_EXIT or out.lstrip().upper().startswith("BLOCKED")
         if code not in (0, BLOCKED_EXIT):
             raise RuntimeError(f"the fixer command for {key} exited {code}"
@@ -218,9 +285,36 @@ class LiveWorld(GhWorld):
         return self._done(op, "fix", key, res, worker=worker, blocked=blocked, head_before=before["head"],
                           head_after=after["head"])
 
+    def _lost(self, op: str) -> dict[str, Any] | None:
+        """The record of a worker that was started for this op and never
+        reported, if the conductor died while it was out. Raises while that
+        worker is still running."""
+        mark = self.inflight.get(op)
+        if mark is None:
+            return None
+        if alive(mark["pid"]):
+            raise RuntimeError(f"the {mark['role']} sent to {mark['pr']} is still running (process {mark['pid']}); "
+                               "wait for it to finish, then continue the run")
+        del self.inflight[op]
+        self._record("worker_lost", mark["pr"], op=op, role=mark["role"], pid=mark["pid"])
+        self._save()
+        return mark
+
+    def _dispatch(self, op: str, role: str, key: str, command: str, env: dict[str, str],
+                  **facts: Any) -> tuple[int, str, str]:
+        """Run a worker, journalled as out for as long as it runs."""
+        def started(pid: int) -> None:
+            self.inflight[op] = {"role": role, "pr": key, "pid": pid, "at": round(time.time()), **facts}
+            self._save()
+        try:
+            return self.worker(command, env, self.worker_timeout, started)
+        finally:  # it reported, failed or timed out: either way it is no longer out
+            if self.inflight.pop(op, None) is not None:
+                self._save()
+
     def _env(self, role: str, key: str, now: dict[str, Any]) -> dict[str, str]:
         return {"CONDUCTOR_ROLE": role, "CONDUCTOR_PR": key, "CONDUCTOR_REPO": f"{self.owner}/{now['repo']}",
-                "CONDUCTOR_NUMBER": str(now["number"]), "CONDUCTOR_BRANCH": now["branch"],
+                "CONDUCTOR_NUMBER": str(now["number"]), "CONDUCTOR_BRANCH": clean_env(now["branch"]),
                 "CONDUCTOR_HEAD": now["head"],
                 "CONDUCTOR_PIPELINE_DIR": str(self.pipeline_dir) if self.pipeline_dir else ""}
 
@@ -231,6 +325,8 @@ class LiveWorld(GhWorld):
         if not self.pipeline_dir:
             return ""
         repo, _, number = key.partition("#")
+        if not re.fullmatch(REPO, repo) or not number.isdigit():
+            raise RuntimeError(f"{key!r} is not a name a review can be filed under")
         path = self.pipeline_dir / "reviews" / f"{repo}-{number}-r{round_no}.md"
         if path.exists():
             if path.read_text() != text:
@@ -261,8 +357,8 @@ class LiveWorld(GhWorld):
         if self.journal:
             self.journal.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.journal.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"applied": self.applied, "events": self.events, "tracked": self.tracked},
-                                      indent=1))
+            tmp.write_text(json.dumps({"applied": self.applied, "events": self.events, "tracked": self.tracked,
+                                       "watched": self.watched, "inflight": self.inflight}, indent=1))
             tmp.replace(self.journal)
 
 

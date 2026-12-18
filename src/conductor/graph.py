@@ -30,7 +30,7 @@ from langgraph.types import interrupt
 
 from . import guards
 from .ledger import parse_review
-from .models import TERMINAL, Policy, fixer_ids, latest_review, new_pr, rounds_used
+from .models import TERMINAL, Policy, fixer_ids, latest_review, new_pr, rounds_used, valid_reviews
 from .tools import ROUTES
 from .world import World
 
@@ -229,9 +229,13 @@ def build_graph(world: World, decider: Decider, policy: Policy, *, guards_enable
         p, a = state["pending"], state["pending"]["args"]
         prs = copy.deepcopy(state["prs"])
         pr = prs[a["pr"]]
-        round_no = rounds_used(pr) + 1
+        # One past the highest round on record, so a gap in the rounds on file is never written into.
+        round_no = max([rv["round"] for rv in valid_reviews(pr)] + [rounds_used(pr)]) + 1
         r = world.review(a["pr"], a.get("focus") or "", round_no, op=op_id(state))
         rec = parse_review(r["text"], reviewer=r["worker"], round_hint=round_no)
+        if rec["round"] != round_no:  # the same rule a review read from a file is held to
+            rec.update(round=round_no, verdict="UNPARSED", head="", trailer=False, required_method=None,
+                       conditions="")
         rec["seen_head"] = pr["head"]  # what the conductor saw when it sent the reviewer
         if rec["reviewer"] in fixer_ids(pr):
             rec["invalid"] = True
@@ -261,8 +265,11 @@ def build_graph(world: World, decider: Decider, policy: Policy, *, guards_enable
                         "result": f"The owner declined the merge of {a['pr']}. {_note(answer)}",
                         "log": [{"kind": "declined", "what": "merge", "pr": a["pr"], "reason": why,
                                  "note": _note(answer)}]}
-            return {"route": "merge", "log": [{"kind": "owner-yes", "to": "merge", "pr": a["pr"], "reason": why,
-                                               "note": _note(answer)}]}
+            # What the owner said yes to, kept with the pending call so the merge node can hold itself to it.
+            ok = {"head": state["prs"][a["pr"]]["head"], "method": a["method"]}
+            return {"route": "merge", "pending": {**state["pending"], "owner_ok": ok},
+                    "log": [{"kind": "owner-yes", "to": "merge", "pr": a["pr"], "reason": why,
+                             "note": _note(answer)}]}
         return {"route": "merge"}
 
     def merge(state: State) -> dict[str, Any]:
@@ -283,10 +290,26 @@ def build_graph(world: World, decider: Decider, policy: Policy, *, guards_enable
                         "result": "BLOCKED by guard at merge time, not carried out. The pull request changed "
                                   "after you chose this action. " + " ".join(why),
                         "log": [{"kind": "blocked", "tool": "merge_pr", "pr": key, "why": why, "at": "merge"}]}
+            # Whether this merge needs the owner is asked again on what is there now. The policy or the
+            # records may have changed since the guard looked, and the owner's yes covers one head and method.
+            needs = policy.owner_approves_merges or (guards_enabled and guards.ask_owner("merge_pr", a, prs, policy))
+            ok = state["pending"].get("owner_ok") or {}
+            if needs and not (ok.get("method") == a["method"] and ok.get("head") == prs[key]["head"]):
+                reason = needs if isinstance(needs, str) else "the owner approves every merge"
+                return {"prs": prs, "blocks": state.get("blocks", 0) + 1,
+                        "result": "BLOCKED at merge time, not carried out. owner-needed: this merge now needs the "
+                                  f"owner's approval and does not have it ({reason}). Propose it again.",
+                        "log": [{"kind": "blocked", "tool": "merge_pr", "pr": key, "at": "merge",
+                                 "why": [f"owner-needed: {reason}"]}]}
         out = world.merge(key, a["method"], expect_head=prs[key]["head"], op=op_id(state))
         if not out.get("merged"):
             return {"prs": prs, "result": f"The forge refused to merge {key}: {out.get('reason', 'no reason given')}",
                     "log": [{"kind": "refused", "pr": key, "why": out.get("reason", "")}]}
+        if out.get("already"):  # found merged at the expected head: by this run before a crash, or by someone else
+            prs[key].update(state="merged")
+            return {"prs": prs, "result": f"{key} was already merged at the head that was to be merged. "
+                                          "No new merge was issued.",
+                    "log": [{"kind": "merge", "pr": key, "method": "", "already": True}]}
         prs[key].update(state="merged", merged_method=a["method"])
         return {"prs": prs, "result": f"Merged {key} by {a['method']}.",
                 "log": [{"kind": "merge", "pr": key, "method": a["method"]}]}

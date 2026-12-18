@@ -13,7 +13,7 @@ from conductor.cli import main
 from conductor.ledger import parse_review
 from conductor.scenarios import BY_NAME
 
-HEAD = "0f371cfafb36aa11"
+HEAD = "0f371cfafb36aa110f371cfafb36aa1100112233"  # a full commit id, as a forge gives
 
 
 def cli(sd, *argv):
@@ -47,11 +47,13 @@ def test_inbox_lists_what_waits_with_its_evidence_and_the_answer(tmp_path, capsy
     assert "thread c" not in out
     assert "MERGE cedar#24 by rebase" in out and "asked because: the approval is conditional" in out
     assert "| **Agent review (round 1): APPROVE, on condition" in out  # the review the answer rests on
-    assert "conductor resume a --approve | --deny" in out
-    assert "QUESTION about birch#11" in out and "conductor resume b --hold | --continue" in out
+    assert re.search(r"conductor resume a --question [0-9a-f]{8} --approve \| --deny", out)
+    assert "QUESTION about birch#11" in out
+    assert re.search(r"conductor resume b --question [0-9a-f]{8} --hold \| --continue", out)
     assert cli(tmp_path, "inbox", "--json") == 0
     got = out_json(capsys)
     assert [g["thread"] for g in got] == ["a", "b"]
+    assert f"--question {got[0]['question_id']} " in out  # the id the command carries is the question's own
     assert got[0]["answers"] == ["approve", "deny"] and got[0]["evidence"]["review"]["verdict"] == "APPROVE"
     assert got[1]["question"]["kind"] == "escalation"
 
@@ -100,7 +102,7 @@ def test_log_of_a_waiting_run_ends_with_the_open_question(tmp_path, capsys):
     capsys.readouterr()
     assert cli(tmp_path, "log", "b") == 0
     out = capsys.readouterr().out
-    assert "WAITING for the owner" in out and "conductor resume b --hold | --continue" in out
+    assert "WAITING for the owner" in out and re.search(r"resume b --question [0-9a-f]{8} --hold \| --continue", out)
     assert cli(tmp_path, "log", "nope") == 2
 
 
@@ -295,7 +297,7 @@ def test_board_shows_questions_and_standing_and_escapes_what_it_shows(tmp_path):
     cli(tmp_path, "sim", "owner_condition", "--pause", "--thread", "a")
     sd = threads.state_dir(tmp_path)
     html = page.render(sd)
-    assert "conductor resume a --approve | --deny" in html
+    assert re.search(r"conductor resume a --question [0-9a-f]{8} --approve \| --deny", html)
     assert "Merge <em>cedar#24</em> by rebase?" in html
     assert "needs owner" in html
     assert "<script" not in html.lower() and "default-src 'none'" in html
@@ -335,7 +337,7 @@ def test_board_server_answers_get_slash_and_nothing_else(tmp_path):
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/") as r:
             body = r.read().decode()
-            assert r.status == 200 and "conductor resume b --hold | --continue" in body
+            assert r.status == 200 and "conductor resume b --question " in body
             assert 'http-equiv="refresh"' in body and r.headers["Cache-Control"] == "no-store"
         for path, method in (("/threads/b.json", "GET"), ("/", "POST")):
             req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method, data=b"x" if method == "POST" else None)
@@ -401,11 +403,18 @@ def test_mcp_offers_reading_tools_and_withholds_the_answer_tool_by_default(tmp_p
 def test_mcp_answer_tool_when_allowed_relays_and_records_the_answer(tmp_path):
     cli(tmp_path, "sim", "owner_condition", "--pause", "--thread", "a")
     sd = threads.state_dir(tmp_path)
-    names, got = mcp_call(sd, "answer_owner_question", {"thread": "a", "answer": "hold"}, allow=True)
+    qid = threads.peek(sd, "a")["question_id"]
+    names, got = mcp_call(sd, "answer_owner_question", {"thread": "a", "question_id": qid, "answer": "hold"},
+                          allow=True)
     assert "answer_owner_question" in names
     assert got.is_error and threads.peek(sd, "a")["state"] == "waiting"  # hold does not fit a merge question
-    _, got = mcp_call(sd, "answer_owner_question", {"thread": "a", "answer": "approve", "note": "owner: yes"},
+    assert "approve or deny" in got.content[0].text  # and the agent is told which answers do
+    _, got = mcp_call(sd, "answer_owner_question", {"thread": "a", "question_id": "00000000", "answer": "approve"},
                       allow=True)
+    assert got.is_error and "no longer 00000000" in got.content[0].text
+    assert threads.peek(sd, "a")["state"] == "waiting"  # an answer meant for another question changes nothing
+    _, got = mcp_call(sd, "answer_owner_question",
+                      {"thread": "a", "question_id": qid, "answer": "approve", "note": "owner: yes"}, allow=True)
     done = payload(got)
     assert done["with"] == {"approve": True, "note": "owner: yes"}
     assert any("Merged cedar#24 by rebase" in ln for ln in done["happened"])
@@ -413,8 +422,9 @@ def test_mcp_answer_tool_when_allowed_relays_and_records_the_answer(tmp_path):
     world = json.loads((sd / "threads" / "a.world.json").read_text())
     asked = [e for e in world["events"] if e["kind"] == "owner"]
     assert asked and asked[-1]["approve"] is True  # on the world's own record, so the audit holds the graph to it
-    _, got = mcp_call(sd, "answer_owner_question", {"thread": "a", "answer": "approve"}, allow=True)
-    assert got.is_error  # nothing left to answer
+    _, got = mcp_call(sd, "answer_owner_question", {"thread": "a", "question_id": qid, "answer": "approve"},
+                      allow=True)
+    assert got.is_error and "no open question" in got.content[0].text
 
 
 def test_mcp_over_stdio_starts_and_answers(tmp_path):

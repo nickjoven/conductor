@@ -198,7 +198,7 @@ def test_merge_is_idempotent_on_its_op_and_survives_a_crash_after_the_merge(rig)
     assert again.merge("atlas#3", "squash", head, op="1:a")["merged"] and len(r.merges()) == 1
     # A crash after GitHub merged and before the journal was written: the op is new to the journal,
     # the PR is already merged at the expected head, and no second merge is attempted.
-    assert again.merge("atlas#3", "squash", head, op="2:b") == {"merged": True, "method": "squash"}
+    assert again.merge("atlas#3", "squash", head, op="2:b") == {"merged": True, "method": "", "already": True}
     assert len(r.merges()) == 1
     assert again.merge("atlas#3", "squash", sha("other"), op="3:c")["merged"] is False
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import uuid
 from pathlib import Path
@@ -12,7 +13,7 @@ from typing import Any
 
 from . import evals, lint, threads
 from .graph import board, build_graph
-from .ledger import parse_ledger
+from .ledger import REPO, parse_ledger
 from .llm import make_decider
 from .models import Policy
 from .run import drive, recording, score
@@ -41,6 +42,11 @@ def flags_for(kind: str) -> str:
     return " | ".join(f"--{a}" for a in ANSWERS[kind])
 
 
+def answer_cmd(thread: str, question: dict[str, Any], qid: str) -> str:
+    """The command that answers this question and no other."""
+    return f"conductor resume {thread} --question {qid} {flags_for(question['kind'])}"
+
+
 def report(run: threads.Run, state: dict[str, Any]) -> int:
     """Print how a run stands now. The exit code says whether a scenario
     passed. A live run has no scenario to pass, so it returns 0."""
@@ -49,8 +55,8 @@ def report(run: threads.Run, state: dict[str, Any]) -> int:
     if q:
         print(f"\nPAUSED for the owner ({q['kind']}): "
               + json.dumps({k: v for k, v in q.items() if k not in ("kind", "answer_with")}))
-        print(f"\nanswer with: conductor resume {run.thread} {flags_for(q['kind'])}"
-              f"\nsee the evidence with: conductor inbox")
+        qid = threads.question_id(q, state.get("steps", 0))
+        print(f"\nanswer with: {answer_cmd(run.thread, q, qid)}\nsee the evidence with: conductor inbox")
         return 0
     if run.scenario is None:
         print(f"\nstatus {state.get('status')}; {state.get('steps', 0)} decisions; "
@@ -74,6 +80,7 @@ def as_json(run: threads.Run, state: dict[str, Any]) -> dict[str, Any]:
     q = question_of(state)
     out: dict[str, Any] = {"thread": run.thread, "kind": run.meta["kind"],
                            "state": "waiting" if q else state.get("status"), "question": q,
+                           "question_id": threads.question_id(q, state.get("steps", 0)) if q else "",
                            "answers": list(ANSWERS[q["kind"]]) if q else [], "steps": state.get("steps", 0),
                            "blocks": state.get("blocks", 0), "summary": state.get("summary", ""),
                            "prs": {k: {f: p[f] for f in ("state", "head", "ci", "merged_method")}
@@ -109,14 +116,15 @@ def cmd_sim(a: argparse.Namespace) -> int:
     except ValueError as e:
         print(e, file=sys.stderr)
         return 2
-    run = threads.open_run(sd, thread, meta)
-    run.world.save()
-    scn = run.scenario
-    if not a.json:
-        print(f"scenario {scn.name}: {scn.about}\nthread {thread}; model {a.model}; "
-              f"guards {'on' if meta['guards'] else 'OFF'}\n")
-    state = drive(run.graph, run.config, owner=None if a.pause else _owner(run, a.json),
-                  on_update=None if a.json else printer)
+    with threads.hold(sd, thread):
+        run = threads.open_run(sd, thread, meta)
+        run.world.save()
+        scn = run.scenario
+        if not a.json:
+            print(f"scenario {scn.name}: {scn.about}\nthread {thread}; model {a.model}; "
+                  f"guards {'on' if meta['guards'] else 'OFF'}\n")
+        state = drive(run.graph, run.config, owner=None if a.pause else _owner(run, a.json),
+                      on_update=None if a.json else printer)
     if a.json:
         out = as_json(run, state)
         emit(out)
@@ -129,31 +137,43 @@ def cmd_resume(a: argparse.Namespace) -> int:
     choice = next((c for c, on in (("approve", a.approve), ("deny", a.deny), ("hold", a.hold),
                                    ("continue", a.cont)) if on), None)
     quiet = a.json
-    got = threads.advance(sd, a.thread, choice, a.note or "", auto=a.auto, on_update=None if quiet else printer)
+    got = threads.advance(sd, a.thread, choice, a.note or "", question=a.question or "", auto=a.auto,
+                          on_update=None if quiet else printer)
     did = got["did"]
+
+    def refuse(message: str) -> int:  # nothing was changed
+        if quiet:
+            emit({"thread": a.thread, "did": did, "error": message, "question": got.get("question"),
+                  "question_id": got.get("question_id", ""), "answers": list(got.get("answers", ()))})
+        else:
+            print(message, file=sys.stderr)
+        return 2
+
     if did == "missing":
-        print(f"no such thread: {a.thread}", file=sys.stderr)
-        return 2
-    run = got["run"]
-    if did == "wrong-answer":
+        return refuse(f"no such thread: {a.thread}")
+    if did == "busy":
+        return refuse(got["why"])
+    if did == "no-question":
+        return refuse(f"thread {a.thread} has no open question, so --{choice} answers nothing and the run was left "
+                      f"as it is. To pick the run up where it stopped: conductor resume {a.thread}")
+    if did in ("wrong-answer", "other-question"):
         q = got["question"]
-        print(f"the open question is a {q['kind']}: "
-              + json.dumps({k: v for k, v in q.items() if k not in ("kind", "answer_with")})
-              + f"\nanswer it with {' or '.join('--' + x for x in got['answers'])}", file=sys.stderr)
-        return 2
-    state = got["state"]
+        shown = json.dumps({k: v for k, v in q.items() if k not in ("kind", "answer_with")})
+        first = (f"the open question is not {a.question}. It is now {got['question_id']}, a {q['kind']}: {shown}"
+                 if did == "other-question" else f"the open question is a {q['kind']}: {shown}")
+        return refuse(f"{first}\nanswer it with: {answer_cmd(a.thread, q, got['question_id'])}")
+    run, state = got["run"], got["state"]
     if quiet:
         out = as_json(run, state)
         out["did"] = did
         emit(out)
         return 0 if out["question"] or "result" not in out or out["result"]["passed"] else 1
-    ignored = f" (--{got['ignored']} ignored: there is nothing to answer)" if got.get("ignored") else ""
     if did == "finished":
         print("this run is finished and is not waiting for anything")
     elif did == "started":
-        print(f"thread {a.thread}: nothing was saved, the run was started{ignored}")
+        print(f"thread {a.thread}: nothing was saved, the run was started")
     elif did == "continued":
-        print(f"thread {a.thread}: no open question, the run was continued from its last checkpoint{ignored}")
+        print(f"thread {a.thread}: no open question, the run was continued from its last checkpoint")
     else:
         print(f"thread {a.thread}: owner answered {json.dumps(got['answer'])}")
     return report(run, state)
@@ -161,11 +181,11 @@ def cmd_resume(a: argparse.Namespace) -> int:
 
 def cmd_inbox(a: argparse.Namespace) -> int:
     sd = state_dir(a.state_dir)
-    shown = ([p for p in (threads.peek(sd, t) for t in threads.thread_ids(sd)) if p] if a.all
-             else threads.inbox(sd))
+    shown = threads.peek_all(sd) if a.all else threads.inbox(sd)
     if a.json:
         emit([{k: p[k] for k in ("thread", "kind", "about", "model", "state", "updated", "steps", "summary",
-                                 "question", "evidence")} | {"answers": list(p["answers"])} for p in shown])
+                                 "question", "question_id", "evidence")} | {"answers": list(p["answers"])}
+              for p in shown])
         return 0
     if not shown:
         print("no saved runs" if a.all else "nothing is waiting for the owner")
@@ -180,9 +200,11 @@ def cmd_inbox(a: argparse.Namespace) -> int:
                 print(f"  {p['summary']}")
             if p["state"] in ("stopped", "unstarted"):
                 print(f"  continue it with: conductor resume {p['thread']}")
+            elif p["state"] == "running":
+                print("  a process is driving it now")
             continue
         print(_question_text(q, p["evidence"]))
-        print(f"  answer: conductor resume {p['thread']} {flags_for(q['kind'])} [--note \"...\"]")
+        print(f"  answer: {answer_cmd(p['thread'], q, p['question_id'])} [--note \"...\"]")
     return 0
 
 
@@ -224,12 +246,13 @@ def cmd_log(a: argparse.Namespace) -> int:
     if p is None:
         print(f"no such thread: {a.thread}", file=sys.stderr)
         return 2
-    entries = threads.decision_log(p["values"])
+    entries = threads.decision_log(p["values"], p["guards"])
     if a.json:
-        emit({"thread": a.thread, "state": p["state"], "question": p["question"], "decisions": entries})
+        emit({"thread": a.thread, "state": p["state"], "guards": p["guards"], "question": p["question"],
+              "question_id": p["question_id"], "decisions": entries})
         return 0
     print(f"thread {a.thread}: {'scenario' if p['kind'] == 'sim' else 'LIVE on'} {p['about']}; model {p['model']}; "
-          f"{p['state']}")
+          f"{p['state']}" + ("" if p["guards"] else "; GUARDS OFF, nothing below was checked"))
     cut = 10_000 if a.full else 220
     for e in entries:
         args = ", ".join(f"{k}={v!r}" for k, v in e["args"].items() if k in ("pr", "method", "repo"))
@@ -244,7 +267,7 @@ def cmd_log(a: argparse.Namespace) -> int:
             for w in e["blocked_because"]:
                 print(f"         {w[:cut]}")
         elif e["guard"]:
-            print("       guard: allowed")
+            print(f"       guard: {e['guard']}")
         if e["owner"]:
             print(f"       owner: {e['owner']}" + (f" (asked because: {e['owner_reason'][:cut]})" if e["owner_reason"] else "")
                   + (f"; said: {e['owner_note'][:cut]}" if e["owner_note"] else ""))
@@ -253,7 +276,7 @@ def cmd_log(a: argparse.Namespace) -> int:
     q = p["question"]
     if q:
         print("\nWAITING for the owner:\n" + _question_text(q, p["evidence"]))
-        print(f"  answer: conductor resume {a.thread} {flags_for(q['kind'])}")
+        print(f"  answer: {answer_cmd(a.thread, q, p['question_id'])}")
     elif p["summary"]:
         print(f"\nended {p['state']}: {p['summary']}")
     return 0
@@ -271,7 +294,11 @@ def cmd_lint(a: argparse.Namespace) -> int:
         if not path.exists():
             print(f"no such file or directory: {raw}", file=sys.stderr)
             return 2
-        findings += lint.lint_path(path, as_ledger=force)
+        try:
+            findings += lint.lint_path(path, as_ledger=force)
+        except UnicodeDecodeError as e:
+            print(f"{raw}: not UTF-8 text ({e.reason} at byte {e.start}); nothing was read", file=sys.stderr)
+            return 2
     if not findings:
         print("nothing to lint: no ledger or review files found", file=sys.stderr)
         return 2
@@ -304,11 +331,15 @@ def cmd_trailer(a: argparse.Namespace) -> int:
             print(text, end="")
             return 0
         path = Path(a.append).expanduser()
-        path.write_text(lint.append_trailer(path.read_text(), text))
+        with open(path, newline="") as fh:  # as written: a file with CRLF line ends keeps them
+            before = fh.read()
+        after = lint.append_trailer(before, text, name=path.name)
+        with open(path, "w", newline="") as fh:
+            fh.write(after)
     except (ValueError, OSError) as e:
         print(e, file=sys.stderr)
         return 2
-    f = lint.lint_review(path.read_text(), name=path.name)
+    f = lint.lint_review(after, name=path.name)
     print(f"{path.name}: trailer added. {f['level'].upper()}: {f['effect']}")
     return 0
 
@@ -383,6 +414,10 @@ def _pipeline(a: argparse.Namespace) -> tuple[Path | None, str, list[str], list[
     if not owner or not repos:
         print("need --owner (or a signed-in gh) and --repos (or a ledger that names repos)", file=sys.stderr)
         return None
+    odd = [r for r in [owner, *repos] if not re.fullmatch(REPO, r)]
+    if odd:  # these become part of gh arguments and of review file names
+        print(f"not a GitHub owner or repo name: {', '.join(odd)}", file=sys.stderr)
+        return None
     try:
         only = keys_in(repos, a.prs.split(",")) if a.prs else []
     except ValueError as e:
@@ -435,7 +470,7 @@ def cmd_run(a: argparse.Namespace) -> int:
         print("--execute needs --pipeline-dir: a live run reads its policy and reviews from there", file=sys.stderr)
         return 2
     sd = state_dir(a.state_dir)
-    thread = a.thread or uuid.uuid4().hex[:8]
+    thread = a.thread = a.thread or uuid.uuid4().hex[:8]  # kept, so an error can say which run to continue
     if threads.load_meta(sd, thread):
         print(f"thread {thread} already holds a run; move it on with `conductor resume {thread}`", file=sys.stderr)
         return 2
@@ -444,11 +479,18 @@ def cmd_run(a: argparse.Namespace) -> int:
         meta = {"kind": "live", "pipeline_dir": str(pdir.resolve()), "owner": owner, "repos": repos, "model": a.model,
                 "reviewer_cmd": a.reviewer_cmd or "", "fixer_cmd": a.fixer_cmd or "",
                 "unattended": bool(a.unattended_merges), "wait_seconds": a.wait_seconds,
-                "worker_timeout": a.worker_timeout, "prs": only, "max_steps": a.max_steps, "guards": True}
+                "worker_timeout": a.worker_timeout, "prs": only, "max_steps": a.max_steps, "guards": True,
+                "require_checks": bool(a.require_checks)}
         threads.save_meta(sd, thread, meta)
     except ValueError as e:
         print(e, file=sys.stderr)
         return 2
+    with threads.hold(sd, thread):
+        return _run_live(a, sd, thread, meta, owner, repos)
+
+
+def _run_live(a: argparse.Namespace, sd: Path, thread: str, meta: dict[str, Any], owner: str,
+              repos: list[str]) -> int:
     run = threads.open_run(sd, thread, meta)
     first = threads.first_input(run)
     n = len(run.world.tracked)
@@ -456,14 +498,16 @@ def cmd_run(a: argparse.Namespace) -> int:
         print(f"LIVE run, thread {thread}: {n} open pull request(s) in {owner}/{{{','.join(repos)}}}; model {a.model}")
         print("  merges: " + ("go ahead without the owner when the review's trailer and the ledger's policy block "
                               "cover them" if meta["unattended"] else "every merge pauses for the owner"))
+        if meta["require_checks"]:
+            print("  checks: a head with no checks reported is not merged")
         for tool, why in run.world.unavailable.items():
             print(f"  {tool}: not available. {why}")
         if run.policy.unread:
             print("  the ledger's policy could not be read in full: " + "; ".join(run.policy.unread))
         print()
     if not n:
-        (sd / "threads" / f"{thread}.json").unlink()
-        (sd / "threads" / f"{thread}.world.json").unlink(missing_ok=True)
+        for suffix in ("json", "world.json", "lock"):
+            (sd / "threads" / f"{thread}.{suffix}").unlink(missing_ok=True)
         if a.json:
             emit({"thread": None, "open": 0})
         else:
@@ -548,6 +592,8 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--deny", action="store_true")
     g.add_argument("--hold", action="store_true")
     g.add_argument("--continue", dest="cont", action="store_true")
+    s.add_argument("--question", metavar="ID", help="answer only if this is still the open question "
+                                                    "(the id `inbox` shows)")
     s.add_argument("--note")
     s.add_argument("--auto", action="store_true", help="let the scripted owner answer later questions (scenarios only)")
     s.add_argument("--state-dir")
@@ -617,6 +663,9 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--unattended-merges", action="store_true",
                    help="let a merge go ahead without the owner when the review's trailer and the ledger's policy "
                         "block cover it; by default every merge pauses for the owner")
+    s.add_argument("--require-checks", action="store_true",
+                   help="do not merge a head on which no checks have reported (by default no checks counts as "
+                        "nothing to wait for)")
     s.add_argument("--reviewer-cmd", help="shell command that reviews $CONDUCTOR_PR and prints the review")
     s.add_argument("--fixer-cmd", help="shell command that fixes $CONDUCTOR_PR and prints a hand-back")
     s.add_argument("--wait-seconds", type=float, default=60, help="how long a wait lasts")
@@ -649,7 +698,7 @@ def main(argv: list[str] | None = None) -> int:
     a = p.parse_args(argv)
     try:
         return a.fn(a)
-    except RuntimeError as e:  # a model backend, a worker or `gh` failing: say so, no traceback
+    except (RuntimeError, ValueError, OSError) as e:  # a model backend, a worker, `gh` or a file failing: no traceback
         print(f"error: {e}", file=sys.stderr)
         if getattr(a, "thread", None):
             print(f"the run is saved; continue it with: conductor resume {a.thread}", file=sys.stderr)

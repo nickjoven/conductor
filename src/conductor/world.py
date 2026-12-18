@@ -340,7 +340,7 @@ class GhWorld:
     def snapshot(self) -> dict[str, dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
         for repo in self.repos:
-            raw = self.runner(["pr", "list", "--repo", f"{self.owner}/{repo}", "--state", "open",
+            raw = self.runner(["pr", "list", "--repo", f"{self.owner}/{repo}", "--state", "open", "--limit", "1000",
                                "--json", "number,headRefName,headRefOid,statusCheckRollup,title"])
             for pr in json.loads(raw or "[]"):
                 out[pr_key(repo, pr["number"])] = {

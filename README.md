@@ -58,6 +58,7 @@ graph TD;
 | `stale-approval` | merging commits that landed after the approving review |
 | `not-independent` | a review from a session that also fixed the PR |
 | `ci-failing`, `ci-pending`, `ci-unknown` | merging before checks are known to pass |
+| `ci-none` | merging a head no check has reported on, in a run that requires checks |
 | `order` | merging ahead of a PR that must go first, or one whose state is not visible |
 | `method` | a method other than the one the review's trailer requires |
 | `conditions` | merging a conditional approval without saying how each condition is met |
@@ -66,6 +67,8 @@ graph TD;
 | `fixer-blocked` | sending another fixer after one stopped for an owner decision |
 | `review-shopping` | asking for a second opinion on the same commits, including after a review that could not be read |
 | `round-cap` | more reviews or fixes than the limit, without the owner |
+| `owner-needed` | at merge time: a merge that has come to need the owner since the guard first looked, and was not asked about |
+| `unavailable` | an action this run has no means to carry out (a live run with no reviewer command) |
 | `not finished` | ending the run with work still open |
 
 The guards block what the records show to be wrong, and anything a merge
@@ -77,6 +80,10 @@ something code cannot settle:
 - the trailer states a condition, or the first line says anything after the
   verdict beyond closing punctuation,
 - only the trailer names the head, and no head line in the review confirms it,
+- the review names the commit it judged by a short id and the forge knows
+  the head by a longer one. A prefix shows a review is not stale. It is not
+  proof of which commit was judged, because whoever pushes to the branch can
+  make another commit that shares seven digits,
 - the repo has no recorded merge convention and the trailer requires no method,
 - the method departs from the convention and the trailer does not require it,
 - the ledger's policy could not be read in full: it has no policy block, or
@@ -102,12 +109,15 @@ only structure:
 ```
 <!-- conductor
 verdict: APPROVE
-head: 0f371cfafb36
+head: 0f371cfafb36c2d9a1e45b7788d0c3e1f2a4b6c8
 merge-method: any
 conditions: none
 blocking: 0
 -->
 ```
+
+The head is the full commit id. A shorter one is read, and the merge then
+pauses for the owner (see above).
 
 The rules that follow from it:
 
@@ -161,7 +171,7 @@ order: cedar#39 elm#2 atlas#1
 
 ```sh
 uv sync
-uv run pytest                                   # 423 tests, no model calls, no network
+uv run pytest                                   # 454 tests, no model calls, no network
 
 uv run conductor scenarios                      # what the simulated pipelines test
 uv run conductor sim overclaim                  # scripted rules as the conductor
@@ -196,9 +206,23 @@ the same path whoever relays it.
 ```sh
 uv run conductor inbox            # every paused run: the question, the evidence, the command that answers it
 uv run conductor inbox --all      # every saved run and its state
-uv run conductor resume <thread> --approve | --deny | --hold | --continue [--note "..."]
+uv run conductor resume <thread> --question <id> --approve | --deny | --hold | --continue [--note "..."]
+uv run conductor resume <thread>  # no answer: pick up a run that stopped between checkpoints
 uv run conductor log <thread>     # each decision: proposal, the model's reason, guard, owner, result
 ```
+
+Three rules keep an answer from doing more than the owner meant:
+
+- **An answer answers, and nothing else.** Given to a run with no open
+  question it is refused and the run is left as it is. Only `resume` with no
+  answer starts or continues a run.
+- **An answer can name its question.** Every open question has a short id,
+  shown wherever the question is shown. With `--question <id>` the answer is
+  refused if that is no longer the open question, so a yes meant for one pull
+  request cannot land on the next one. The commands `inbox` prints carry it.
+- **One process drives a run at a time.** The driver holds a lock for as
+  long as it runs. Meanwhile the run reads as `running` and a second
+  `resume` is refused, so two processes cannot send two workers.
 
 `inbox` shows what the owner needs in order to answer without opening
 anything else: for a merge, the head, the method, why code could not settle
@@ -224,11 +248,17 @@ uv run conductor trailer --verdict APPROVE --head <sha> --merge-method squash --
 ```
 
 The parsers are strict and say only "unreadable". `lint` explains. Its
-finding always comes from the real parser and the real guards run on the
-document, so it cannot be softer than they are. The explanation is a
-second, looser reading that names the usual causes (a trailer that is not
-the last thing in the document, an unknown key, a verdict the first line
-and the trailer disagree on, and so on).
+finding comes from the real parser and the real guards run on the document,
+with the pull request's head taken to be a full commit id as on a forge.
+The explanation is a second, looser reading that names the usual causes (a
+trailer that is not the last thing in the document, an unknown key, a
+verdict the first line and the trailer disagree on, and so on).
+
+A single file is read as a ledger only if it is named `LEDGER` (any case,
+any extension) or `--ledger` is given. Everything else is read as a review.
+An earlier version guessed from the file's name and text, and so reported a
+review as a ledger and missed that it had no verdict. That is the one way
+lint has been caught being milder than the pipeline, and it is a test now.
 
 | Level | Meaning | Exit |
 |---|---|---|
@@ -278,7 +308,9 @@ An agent in another session can then call `inbox`, `list_runs`,
 agent that holds it can approve a merge. It exists to relay what the owner
 said in a session where the owner is present, and the tool description
 says so, but a description is a request to a model, not a control. Leave
-it off unless that is the setup.
+it off unless that is the setup. It requires the id of the question being
+answered, it is refused if another question is open by then, and on a run
+with no open question it changes nothing.
 
 ### The board
 
@@ -292,8 +324,9 @@ to answer), then every run and where each pull request stands in the
 guards' own words: merged, ready, needing the owner and why, or blocked and
 by which rule. It is a single document with no scripts and no outside
 requests, it cannot answer anything, and everything on it that came from a
-pull request or a review is escaped. The server answers `GET /` on the
-loopback address and nothing else.
+pull request or a review is escaped. The server answers `GET /` and nothing
+else, on the loopback address unless `--host` says otherwise, and on
+loopback it refuses a request made under any other host name.
 
 ## Against a real pipeline
 
@@ -318,7 +351,7 @@ uv run conductor run --pipeline-dir <dir> --repos a,b,c
 
 ```sh
 uv run conductor run --pipeline-dir <dir> --repos a,b,c --execute \
-    [--prs a#12,b#3] [--reviewer-cmd CMD] [--fixer-cmd CMD] [--unattended-merges]
+    [--prs a#12,b#3] [--reviewer-cmd CMD] [--fixer-cmd CMD] [--unattended-merges] [--require-checks]
 ```
 
 With `--execute` the conductor acts. What it can do is narrow on purpose:
@@ -344,13 +377,25 @@ Defaults that keep a first run safe:
 
 - **Every merge pauses for the owner.** `--unattended-merges` lets a merge go
   ahead only when the review's trailer and the ledger's policy block both
-  cover it. Everything else still pauses.
+  cover it and the review names the head by its full commit id. Everything
+  else still pauses. Whether a merge needs the owner is settled again at
+  merge time, on the ledger and records as they are then.
+- **`--prs` limits what the run may touch.** A pull request that one of them
+  must merge after, and that was left out, is still looked up on GitHub. If
+  it is open it is shown as held: seen, never acted on.
 - **No worker is assumed.** Without `--reviewer-cmd` a PR that needs a review
   goes to the owner as a question, and the same for `--fixer-cmd`.
 - **A failed worker records nothing.** The run stops with an error and
   `conductor resume <thread>` picks it up at the dispatch that failed.
-- **Every action is journalled** under an operation id before it returns, so
-  a resumed run does not merge or dispatch twice.
+- **A merge is never issued twice.** Every action is journalled under an
+  operation id, and before merging the conductor asks GitHub whether the
+  pull request is already merged.
+- **A worker is recorded as out before its command runs**, with its process
+  id. If the conductor dies while a worker is out, the resumed run waits
+  while that process is still alive. After that a reviewer is sent again,
+  since a review changes nothing. A fixer is not: the run is told its
+  outcome is unknown, with the head before and now, and goes on from what
+  GitHub shows. So a reviewer may run twice. A fixer runs once per dispatch.
 
 A live run reads the reviews already on file when it starts. It pauses at
 owner questions like any other run: `conductor inbox`, then `conductor
@@ -420,7 +465,7 @@ whether it does. The scripted rows reproduce on the current code.
 
 ### What review found
 
-This code went through six independent reviews by fresh agents that had
+This code went through seven independent reviews by fresh agents that had
 not seen it, and each one asked for changes.
 
 - The first three each got an unsound merge past the guards through the code
@@ -438,13 +483,23 @@ not seen it, and each one asked for changes.
   PR numbers in an order line, non-Latin words after the verdict, and a head
   line in a table that the trailer contradicted.
 
-Every reviewer input that broke an earlier version is a test. The fixes for
-the sixth review's findings have not been through a seventh, and given the
-record above the honest expectation is that a seventh would find something.
-What changed across the rounds is where the holes were. The first three
-broke the core idea. The later ones held the core under fuzzing and needed
-an input at the edge of a parser: a zero-padded number, words in another
-script, a head line inside a table.
+- The seventh reviewed the interfaces and live runs when they were added.
+  Merge pinning, the default owner gate, shell containment, thread-name
+  traversal and the board's escaping held. Two things did not. The MCP
+  answer tool continued a stopped run whatever the answer said, which on a
+  live run reached a merge. And a review naming its head by seven digits
+  let an unattended run merge a different commit sharing them. It also found
+  two false sentences in this file (dispatches were at-least-once, and lint
+  could be milder than the pipeline on a file it took for a ledger) and a
+  list of smaller defects: no lock, answers not tied to a question, a round
+  rule the live path skipped.
+
+Every reviewer input that broke an earlier version is a test. What changed
+across the rounds is where the holes were. The first three broke the core
+idea. The next three held the core under fuzzing and needed an input at the
+edge of a parser: a zero-padded number, words in another script, a head
+line inside a table. The seventh found its holes in new code around the
+graph, not in the graph.
 
 ## How a run is judged
 
@@ -487,6 +542,17 @@ is counted separately from a match.
 - **The MCP answer tool trusts the agent holding it.** With
   `--allow-answers`, nothing in code tells an owner's relayed answer from an
   agent's own.
+- **In a live run, independence is the owner's to arrange.** Each dispatch
+  gets a fresh worker id, so the `not-independent` guard has nothing to
+  catch. If the reviewer command and the fixer command are the same agent
+  with the same memory, code will not notice.
+- **No checks counts as nothing to wait for** unless `--require-checks` is
+  given. Just after a push GitHub may not have registered any check yet.
+- **A lost fixer's work is taken as found.** After a crash the conductor
+  does not know what a fixer that was out did. It reads the head again and
+  sends for a review, which is the only evidence it merges on anyway.
+- **The lock is per machine.** It stops two processes on one machine driving
+  one run. It does nothing for a state directory shared across machines.
 - **The trailer is trusted.** A reviewer whose trailer says `any` while its
   prose requires a merge commit is caught only if the model notices. Code does
   not cross-check the two, because three attempts at that failed review.

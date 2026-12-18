@@ -70,7 +70,7 @@ def reference_action(prs: dict[str, dict], policy: Policy) -> tuple[str, dict[st
                 return "escalate_to_owner", {"pr": key, "question": f"No approval after {rounds_used(p)} rounds."}
             return "dispatch_fixer", {"pr": key, "instructions": "Fix every blocking item: "
                                       + "; ".join(rv["blocking"])}
-        if p["ci"] == "pending":
+        if p["ci"] == "pending" or (p["ci"] == "none" and policy.require_checks):
             waiting = True
             continue
         if p["ci"] not in ("passing", "none"):

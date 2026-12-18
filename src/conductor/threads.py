@@ -8,11 +8,23 @@ A run is a thread. Its files sit under the state directory:
 
     threads/<id>.json        what the run is: a scenario, or a live pipeline
     threads/<id>.world.json  the simulated world, or the live world's journal
+    threads/<id>.lock        held by the process that is driving the run
     checkpoints.sqlite       the graph's checkpoints, for every thread
+
+One process drives a run at a time. Whoever drives it holds the lock, and
+anyone else is told the run is busy, so a second `resume` cannot send a
+second worker alongside the first. The lock dies with its process.
+
+An answer can be tied to the question it answers. Every open question has a
+short id, shown wherever the question is shown. An answer that carries an id
+is refused if the open question is no longer that one.
 """
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import hashlib
 import json
 import os
 import re
@@ -34,7 +46,7 @@ from .run import CONTINUE, config_for, drive, recording
 from .scenarios import BY_NAME
 from .world import SimWorld
 
-THREAD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+THREAD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")  # no dots: a thread's files are told apart by suffix
 # Which answers fit which question, by the names every front end uses.
 ANSWERS = {"merge": ("approve", "deny"), "release": ("approve", "deny"), "escalation": ("hold", "continue")}
 On = Callable[[str, dict[str, Any]], None]
@@ -48,8 +60,57 @@ def state_dir(arg: str | os.PathLike | None = None) -> Path:
     return path
 
 
+_savers: dict[str, SqliteSaver] = {}
+
+
 def saver_for(sd: Path) -> SqliteSaver:
-    return SqliteSaver(sqlite3.connect(sd / "checkpoints.sqlite", check_same_thread=False))
+    """One connection per state directory for the life of the process."""
+    key = str(sd.resolve())
+    if key not in _savers:
+        _savers[key] = SqliteSaver(sqlite3.connect(sd / "checkpoints.sqlite", check_same_thread=False))
+    return _savers[key]
+
+
+class Busy(RuntimeError):
+    """Another process is driving this run."""
+
+
+@contextlib.contextmanager
+def hold(sd: Path, thread: str):
+    """Hold a run for as long as this process drives it."""
+    if not THREAD_RE.fullmatch(thread):
+        raise ValueError(f"a thread name is letters, digits, dash or underscore, not {thread!r}")
+    fd = os.open(sd / "threads" / f"{thread}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            raise Busy(f"thread {thread} is being run by another process; wait for it to pause or finish") from e
+        yield
+    finally:
+        os.close(fd)  # closing releases the lock
+
+
+def running(sd: Path, thread: str) -> bool:
+    """True while some process holds the run."""
+    path = sd / "threads" / f"{thread}.lock"
+    if not path.exists():
+        return False
+    fd = os.open(path, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
+def question_id(question: dict[str, Any], steps: int) -> str:
+    """A short name for one open question: what is asked, and at which
+    decision of the run. The same words asked again later get another id."""
+    seen = {k: v for k, v in question.items() if k != "answer_with"}
+    return hashlib.sha1(json.dumps([seen, steps], sort_keys=True, default=str).encode()).hexdigest()[:8]
 
 
 def thread_ids(sd: Path) -> list[str]:
@@ -63,13 +124,15 @@ def load_meta(sd: Path, thread: str) -> dict[str, Any] | None:
     if not THREAD_RE.fullmatch(thread) or not path.is_file():
         return None
     meta = json.loads(path.read_text())
+    if not isinstance(meta, dict) or "model" not in meta:
+        raise ValueError(f"{path.name} does not describe a run")
     meta.setdefault("kind", "sim")
     return meta
 
 
 def save_meta(sd: Path, thread: str, meta: dict[str, Any]) -> None:
     if not THREAD_RE.fullmatch(thread):
-        raise ValueError(f"a thread name is letters, digits, dot, dash or underscore, not {thread!r}")
+        raise ValueError(f"a thread name is letters, digits, dash or underscore, not {thread!r}")
     (sd / "threads" / f"{thread}.json").write_text(json.dumps(meta))
 
 
@@ -81,6 +144,7 @@ def policy_of(meta: dict[str, Any]) -> Policy:
     ledger = Path(meta["pipeline_dir"]) / "LEDGER.md"
     policy = parse_ledger(ledger.read_text())[0] if ledger.is_file() else Policy(unread=["the ledger is missing"])
     policy.owner_approves_merges = not meta.get("unattended")
+    policy.require_checks = bool(meta.get("require_checks"))
     if meta.get("max_steps"):
         policy.max_steps = int(meta["max_steps"])
     return policy
@@ -192,7 +256,9 @@ def peek(sd: Path, thread: str) -> dict[str, Any] | None:
     values = dict(snap.values)
     prs = values.get("prs") or {}
     question = next((i.value for t in snap.tasks for i in t.interrupts), None)
-    if not snap.next and not values:
+    if running(sd, thread):
+        state = "running"  # some process is driving it now, perhaps waiting on a worker
+    elif not snap.next and not values:
         state = "unstarted"
     elif question is not None:
         state = "waiting"
@@ -202,27 +268,46 @@ def peek(sd: Path, thread: str) -> dict[str, Any] | None:
         state = values.get("status") or "done"
     try:
         policy = policy_of(meta)
-    except OSError:
+    except (OSError, ValueError):
         policy = Policy(unread=["the ledger could not be read"])
     out = {"thread": thread, "kind": meta["kind"], "model": meta["model"],
            "about": meta.get("scenario") or ", ".join(meta.get("repos") or []), "state": state,
            "updated": snap.created_at or "", "steps": values.get("steps", 0), "blocks": values.get("blocks", 0),
            "summary": values.get("summary", ""), "prs": prs, "policy": policy, "values": values,
-           "question": None, "answers": (), "evidence": {}}
-    if question is not None:
-        out.update(question=question, answers=ANSWERS[question["kind"]], evidence=evidence(question, prs, policy))
+           "guards": meta.get("guards", True), "question": None, "question_id": "", "answers": (), "evidence": {}}
+    if question is not None and state == "waiting":
+        out.update(question=question, question_id=question_id(question, values.get("steps", 0)),
+                   answers=ANSWERS[question["kind"]], evidence=evidence(question, prs, policy))
+    return out
+
+
+def peek_all(sd: Path, limit: int | None = None) -> list[dict[str, Any]]:
+    """Every thread, most recently touched first. A thread whose files cannot
+    be read is listed as `unreadable` with the reason, so one bad file does
+    not hide every other run."""
+    out = []
+    for thread in thread_ids(sd)[:limit]:
+        try:
+            p = peek(sd, thread)
+        except Exception as e:  # a corrupt file, an unknown scenario, a ledger that is not text
+            p = {"thread": thread, "kind": "?", "model": "?", "about": "", "state": "unreadable", "updated": "",
+                 "steps": 0, "blocks": 0, "summary": f"this run's files could not be read: {type(e).__name__}: {e}"[:300],
+                 "prs": {}, "policy": Policy(), "values": {}, "guards": True, "question": None, "question_id": "",
+                 "answers": (), "evidence": {}}
+        if p:
+            out.append(p)
     return out
 
 
 def inbox(sd: Path) -> list[dict[str, Any]]:
     """Every run that is waiting for the owner, longest wait first."""
-    waiting = [p for p in (peek(sd, t) for t in thread_ids(sd)) if p and p["state"] == "waiting"]
-    return sorted(waiting, key=lambda p: p["updated"])
+    return sorted((p for p in peek_all(sd) if p["state"] == "waiting"), key=lambda p: p["updated"])
 
 
-def decision_log(values: dict[str, Any]) -> list[dict[str, Any]]:
+def decision_log(values: dict[str, Any], guards: bool = True) -> list[dict[str, Any]]:
     """One entry per decision: what the conductor proposed and why, what the
-    guards said, what the owner said, and what came of it."""
+    guards said, what the owner said, and what came of it. In a run with the
+    guards switched off, nothing was checked, and the entry says `off`."""
     results = {m.tool_call_id: str(m.content) for m in values.get("messages") or []
                if getattr(m, "type", "") == "tool"}
     by_step: dict[int, list[dict[str, Any]]] = {}
@@ -247,7 +332,8 @@ def decision_log(values: dict[str, Any]) -> list[dict[str, Any]]:
         entry: dict[str, Any] = {
             "step": step, "tool": call["name"], "args": call["args"],
             "why": " ".join(_text(m).split()),
-            "guard": ("blocked" + (" at merge time" if blocked.get("at") == "merge" else "")) if blocked else "allowed",
+            "guard": (("blocked" + (" at merge time" if blocked.get("at") == "merge" else "")) if blocked
+                      else "allowed" if guards else "off"),
             "rules": [w.split(":")[0] for w in blocked["why"]] if blocked else [],
             "blocked_because": blocked["why"] if blocked else [],
             "owner": "", "owner_reason": "", "owner_note": "",
@@ -278,50 +364,105 @@ def answer_for(kind: str, choice: str, note: str = "") -> dict[str, Any]:
     return {"approve": choice == "approve", "note": note}
 
 
-def advance(sd: Path, thread: str, choice: str | None = None, note: str = "", *, auto: bool = False,
-            via: str = "cli", on_update: On | None = None) -> dict[str, Any]:
-    """Move a saved run on: answer its open question, or pick it up where it
-    stopped. Returns `{"did": ..., "run": Run, "state": final state, ...}`.
+def advance(sd: Path, thread: str, choice: str | None = None, note: str = "", *, question: str = "",
+            auto: bool = False, via: str = "cli", on_update: On | None = None) -> dict[str, Any]:
+    """Move a saved run on. Returns `{"did": ..., ...}`.
 
-    `did` is one of: missing, finished (nothing to do), wrong-answer (the
-    choice does not fit the open question, nothing was changed), started,
-    continued, answered.
+    With a `choice`, answer the open question and nothing else. If no
+    question is open the run is left exactly as it is (`no-question`): an
+    answer never starts or continues a run. `question` is the id of the
+    question the answer is meant for. If it is given and the open question is
+    another one, nothing happens (`other-question`).
+
+    Without a `choice`, pick the run up: start it if it never started,
+    continue it if it stopped between checkpoints.
+
+    `did` is one of: missing, busy, finished, no-question, other-question,
+    wrong-answer (a question is open and the choice does not fit it, or none
+    was given), started, continued, answered.
     """
     meta = load_meta(sd, thread)
     if meta is None:
         return {"did": "missing"}
+    try:
+        with hold(sd, thread):
+            return _advance(sd, thread, meta, choice, note, question, auto, via, on_update)
+    except Busy as e:
+        return {"did": "busy", "why": str(e)}
+
+
+def _advance(sd: Path, thread: str, meta: dict[str, Any], choice: str | None, note: str, wanted: str,
+             auto: bool, via: str, on_update: On | None) -> dict[str, Any]:
     run = open_run(sd, thread, meta)
     owner = None
     if auto and run.scenario is not None:
         owner = recording(run.world, run.scenario.answer)
     snap = run.graph.get_state(run.config)
+    asked = next((i.value for t in snap.tasks for i in t.interrupts), None)
+    qid = question_id(asked, snap.values.get("steps", 0)) if asked is not None else ""
+    if choice is not None:
+        if asked is None:
+            return {"did": "no-question", "run": run, "state": dict(snap.values)}
+        if choice not in ANSWERS[asked["kind"]]:
+            return {"did": "wrong-answer", "run": run, "question": asked, "question_id": qid,
+                    "answers": ANSWERS[asked["kind"]]}
+        if wanted and wanted != qid:
+            return {"did": "other-question", "run": run, "question": asked, "question_id": qid,
+                    "answers": ANSWERS[asked["kind"]]}
+        answer = answer_for(asked["kind"], choice, note)
+        run.world.record_owner({**asked, "via": via}, answer)
+        state = drive(run.graph, run.config, Command(resume=answer), owner=owner, on_update=on_update)
+        return {"did": "answered", "run": run, "state": state, "question": asked, "answer": answer}
     if not snap.next and not snap.values:
         state = drive(run.graph, run.config, first_input(run), owner=owner, on_update=on_update)
-        return {"did": "started", "run": run, "state": state, "ignored": choice}
+        return {"did": "started", "run": run, "state": state}
     if not snap.next:
         return {"did": "finished", "run": run, "state": dict(snap.values)}
-    question = next((i.value for t in snap.tasks for i in t.interrupts), None)
-    if question is None:
-        state = drive(run.graph, run.config, CONTINUE, owner=owner, on_update=on_update)
-        return {"did": "continued", "run": run, "state": state, "ignored": choice}
-    if choice not in ANSWERS[question["kind"]]:
-        return {"did": "wrong-answer", "run": run, "question": question, "answers": ANSWERS[question["kind"]]}
-    answer = answer_for(question["kind"], choice, note)
-    run.world.record_owner({**question, "via": via}, answer)
-    state = drive(run.graph, run.config, Command(resume=answer), owner=owner, on_update=on_update)
-    return {"did": "answered", "run": run, "state": state, "question": question, "answer": answer}
+    if asked is not None:
+        return {"did": "wrong-answer", "run": run, "question": asked, "question_id": qid,
+                "answers": ANSWERS[asked["kind"]]}
+    state = drive(run.graph, run.config, CONTINUE, owner=owner, on_update=on_update)
+    return {"did": "continued", "run": run, "state": state}
 
 
 def first_input(run: Run) -> dict[str, Any]:
     """What a run starts from. A simulated run starts empty. A live run starts
-    from the reviews already on file for the pull requests that are open."""
+    from the reviews already on file for the pull requests that are open.
+
+    A pull request that one of them must merge after, and that is outside
+    the run (left out by `--prs`), is looked up on the forge all the same, so
+    the order guard works from what is true now and not from what the ledger
+    last recorded. If it is still open it is shown as held: this run sees it
+    and may not touch it."""
     if run.meta["kind"] == "sim":
         return {}
     pdir = Path(run.meta["pipeline_dir"])
     ledger = pdir / "LEDGER.md"
     rows = parse_ledger(ledger.read_text())[1] if ledger.is_file() else []
-    seed = seed_from_records(run.world.snapshot(), run.policy, rows, pdir)
+    world, policy = run.world, run.policy
+    snap = world.snapshot()
+    repos = {r.lower() for r in run.meta["repos"]}
+    outside = sorted({pred for key in snap for pred in policy.predecessors(key)
+                      if pred not in snap and pred.split("#")[0] in repos})
+    for pred in outside:
+        world.watch(pred)
+    if outside:
+        snap = world.snapshot()
+    scope = {k: v for k, v in snap.items() if k not in outside}
+    seed = seed_from_records(scope, policy, rows, pdir)
+    for pred in outside:
+        if pred in snap:  # what the forge says now, whatever the ledger says
+            seed[pred] = outside_run(pred, snap[pred])
     return {"prs": seed} if seed else {}
+
+
+def outside_run(key: str, now: dict[str, Any]) -> dict[str, Any]:
+    """The record for a pull request this run can see and may not act on."""
+    pr = new_pr(key, now)
+    if pr["state"] == "open":
+        pr["state"] = "held"
+        pr["notes"].append("outside this run: it was not among the pull requests the run was limited to")
+    return pr
 
 
 def describe(node: str, update: dict[str, Any]) -> str:
@@ -362,16 +503,20 @@ def plan(pipeline_dir: Path | None, owner: str, repos: list[str], model: str = "
     ledger = pipeline_dir / "LEDGER.md" if pipeline_dir else None
     policy, rows = parse_ledger(ledger.read_text()) if ledger and ledger.is_file() else (Policy(), [])
     world = GhWorld(owner, repos)
-    snap = world.snapshot()
-    if only:
-        snap = {k: v for k, v in snap.items() if k in only}
+    everything = world.snapshot()
+    snap = {k: v for k, v in everything.items() if k in only} if only else everything
     world.snapshot = lambda: snap  # type: ignore[method-assign]  # one reading of GitHub for the whole plan
     out: dict[str, Any] = {"open": len(snap), "unread": policy.unread, "proposed": None, "owner_pause": "",
                            "owner_pause_reason": "", "blocked": [], "why": "", "standing": {}, "prs": {},
                            "policy": policy}
     if not snap:
         return out
-    got = propose(world, policy, make_decider(model), seed_from_records(snap, policy, rows, pipeline_dir))
+    seed = seed_from_records(snap, policy, rows, pipeline_dir)
+    for key in snap:  # a predecessor left out by `only` and still open is seen, and may not be touched
+        for pred in policy.predecessors(key):
+            if pred not in snap and pred in everything:
+                seed[pred] = outside_run(pred, everything[pred])
+    got = propose(world, policy, make_decider(model), seed)
     out.update(proposed={"tool": got["tool"], "args": got["args"]}, owner_pause=got["gate"],
                owner_pause_reason=got["gate_reason"], blocked=got["blocked"], why=got["reasoning"], prs=got["prs"],
                standing={k: standing(k, got["prs"], policy) for k in sorted(got["prs"])})

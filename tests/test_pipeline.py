@@ -449,9 +449,10 @@ def test_cli_does_not_report_an_old_run_under_a_new_header(tmp_path, capsys):
 
 def test_cli_resume_takes_only_answers_that_fit_the_question(tmp_path, capsys):
     assert cli(tmp_path, "sim", "round_cap", "--pause", "--thread", "t") == 0
-    assert "resume t --hold | --continue" in capsys.readouterr().out
+    assert " --hold | --continue" in capsys.readouterr().out
     assert cli(tmp_path, "resume", "t", "--approve") == 2
-    assert "answer it with --hold or --continue" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "the open question is a escalation" in err and "--hold | --continue" in err
     assert cli(tmp_path, "resume", "t", "--hold") == 0
 
 

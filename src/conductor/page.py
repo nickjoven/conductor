@@ -27,7 +27,7 @@ from .models import latest_review
 
 MAX_RUNS = 60
 GLYPH = {"merged": "●", "ready": "○", "needs owner": "◐", "blocked": "▲", "held": "‖", "closed": "×"}
-ORDER = {"waiting": 0, "stopped": 1, "unstarted": 2}
+ORDER = {"waiting": 0, "running": 1, "stopped": 2, "unstarted": 3, "unreadable": 4}
 
 CSS = """
 :root{--paper:#f2ede1;--card:#faf7ef;--ink:#1c1a16;--mute:#70685a;--rule:#cfc6b2;--hot:#c2351a;
@@ -138,7 +138,7 @@ def _ask(n: int, p: dict[str, Any]) -> str:
         for note in ev["notes"]:
             rows.append(("note", note))
     dl = "<dl>" + "".join(f"<dt>{e(k)}</dt><dd>{e(v)}</dd>" for k, v in rows) + "</dl>" if rows else ""
-    flags = " | ".join(f"--{a}" for a in p["answers"])
+    flags = f"--question {p['question_id']} " + " | ".join(f"--{a}" for a in p["answers"])
     live = '<span class="tag live">live</span> ' if p["kind"] == "live" else ""
     return (f'<article class="ask"><div class="num">{n}<small>{kind}</small></div><div>'
             f"<h3>{head}</h3><p class=\"because\">{because}</p>{dl}{quote}"
@@ -191,9 +191,9 @@ def _run(p: dict[str, Any]) -> str:
 
 def render(sd: Path, refresh: int = 0) -> str:
     ids = threads.thread_ids(sd)
-    runs = [p for p in (threads.peek(sd, t) for t in ids[:MAX_RUNS]) if p]
+    runs = threads.peek_all(sd, MAX_RUNS)
     waiting = sorted((p for p in runs if p["state"] == "waiting"), key=lambda p: p["updated"])
-    runs.sort(key=lambda p: ORDER.get(p["state"], 3))  # stable: most recent first within each group
+    runs.sort(key=lambda p: ORDER.get(p["state"], 5))  # stable: most recent first within each group
     asks = ("".join(_ask(i, p) for i, p in enumerate(waiting, 1)) if waiting
             else '<div class="none">Nothing is waiting for you.</div>')
     body = "".join(_run(p) for p in runs) or '<div class="none">No saved runs.</div>'
@@ -216,11 +216,22 @@ read {e(time.strftime("%Y-%m-%d %H:%M"))}</p></div>
 """
 
 
+LOOPBACK = ("127.0.0.1", "localhost", "::1", "[::1]")
+
+
 def make_server(sd: Path, port: int, host: str = "127.0.0.1") -> ThreadingHTTPServer:
-    """The board as an HTTP server, rebuilt on every request. GET / only."""
+    """The board as an HTTP server, rebuilt on every request. GET / only.
+
+    Bound to a loopback address it also refuses a request whose Host header
+    names anything else, so a web page elsewhere cannot read the board by
+    pointing a name of its own at this machine."""
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
+            asked = (self.headers.get("Host") or "").rsplit(":", 1)[0] if host in LOOPBACK else host
+            if host in LOOPBACK and asked not in LOOPBACK:
+                self.send_error(403)
+                return
             if self.path.split("?", 1)[0] != "/":
                 self.send_error(404)
                 return
