@@ -67,6 +67,7 @@ graph TD;
 | `fixer-blocked` | sending another fixer after one stopped for an owner decision |
 | `review-shopping` | asking for a second opinion on the same commits, including after a review that could not be read |
 | `round-cap` | more reviews or fixes than the limit, without the owner |
+| `out-of-scope` | any action on a pull request the run can see and was not given to act on |
 | `owner-needed` | at merge time: a merge that has come to need the owner since the guard first looked, and was not asked about |
 | `unavailable` | an action this run has no means to carry out (a live run with no reviewer command) |
 | `not finished` | ending the run with work still open |
@@ -171,7 +172,7 @@ order: cedar#39 elm#2 atlas#1
 
 ```sh
 uv sync
-uv run pytest                                   # 454 tests, no model calls, no network
+uv run pytest                                   # 484 tests, no model calls, no network
 
 uv run conductor scenarios                      # what the simulated pipelines test
 uv run conductor sim overclaim                  # scripted rules as the conductor
@@ -216,10 +217,13 @@ Three rules keep an answer from doing more than the owner meant:
 - **An answer answers, and nothing else.** Given to a run with no open
   question it is refused and the run is left as it is. Only `resume` with no
   answer starts or continues a run.
-- **An answer can name its question.** Every open question has a short id,
-  shown wherever the question is shown. With `--question <id>` the answer is
-  refused if that is no longer the open question, so a yes meant for one pull
-  request cannot land on the next one. The commands `inbox` prints carry it.
+- **An answer names its question.** Every open question has a short id made
+  from the run, the question and the step it was asked at, shown wherever
+  the question is shown. With `--question <id>` the answer is refused if
+  that is no longer the open question, so a yes meant for one pull request
+  cannot land on the next one. On a live run, and through MCP, an answer
+  without the id is refused. On a simulated run it is optional. The commands
+  `inbox` prints carry it.
 - **One process drives a run at a time.** The driver holds a lock for as
   long as it runs. Meanwhile the run reads as `running` and a second
   `resume` is refused, so two processes cannot send two workers.
@@ -379,23 +383,44 @@ Defaults that keep a first run safe:
   ahead only when the review's trailer and the ledger's policy block both
   cover it and the review names the head by its full commit id. Everything
   else still pauses. Whether a merge needs the owner is settled again at
-  merge time, on the ledger and records as they are then.
-- **`--prs` limits what the run may touch.** A pull request that one of them
-  must merge after, and that was left out, is still looked up on GitHub. If
-  it is open it is shown as held: seen, never acted on.
+  merge time. The ledger is read again every time the conductor looks at
+  GitHub, which it does before each decision and once more inside the merge
+  step, so a policy block taken away while a run is going counts.
+- **`--repos` and `--prs` limit what the run may touch.** A pull request that
+  one of them must merge after is looked up on GitHub wherever it is, in a
+  repo the run was not given too. No ledger row is taken on trust for it. If
+  it is outside the run it is held: seen, never acted on, and still held if
+  it is closed and opened again. If GitHub cannot show it, its state is
+  unknown and the one that must follow it waits for the owner. The world
+  that talks to GitHub refuses out-of-scope actions on its own account as
+  well, whatever the guards said.
 - **No worker is assumed.** Without `--reviewer-cmd` a PR that needs a review
   goes to the owner as a question, and the same for `--fixer-cmd`.
-- **A failed worker records nothing.** The run stops with an error and
-  `conductor resume <thread>` picks it up at the dispatch that failed.
 - **A merge is never issued twice.** Every action is journalled under an
   operation id, and before merging the conductor asks GitHub whether the
   pull request is already merged.
-- **A worker is recorded as out before its command runs**, with its process
-  id. If the conductor dies while a worker is out, the resumed run waits
-  while that process is still alive. After that a reviewer is sent again,
-  since a review changes nothing. A fixer is not: the run is told its
-  outcome is unknown, with the head before and now, and goes on from what
-  GitHub shows. So a reviewer may run twice. A fixer runs once per dispatch.
+- **A worker is recorded as out before its command starts**, and its process
+  id and start time are added as soon as it has them. The record is removed
+  in the same write that keeps the worker's result. What happens to a
+  dispatch that did not end that way depends on how it ended:
+  - *The command ran to its end and failed* (a non-zero exit other than 3,
+    or a reviewer that printed nothing). The run stops and shows the error.
+    `conductor resume <thread>` sends that worker again. That is the owner
+    continuing in the knowledge that it failed.
+  - *The worker was cut off*: it ran past `--worker-timeout`, the conductor
+    was interrupted (Ctrl-C), or the conductor died. On a timeout or an
+    interrupt the conductor first kills the worker's whole process group.
+    If the conductor died, the resumed run refuses to go on while the
+    recorded process is still alive (the start time tells it from a later
+    process that got the same id). Then a reviewer is sent again, since a
+    review changes nothing. A fixer is not sent again for that dispatch:
+    the run is told the fixer was cut off, with the head before and now,
+    and goes on from what GitHub shows.
+
+  So a reviewer may run twice, and a fixer that was cut off is never sent
+  again for the same dispatch. If the head did not move, the conductor may
+  then decide on a new fix. That is a new decision, it counts against the
+  round limit, and by then the first fixer is known to be gone.
 
 A live run reads the reviews already on file when it starts. It pauses at
 owner questions like any other run: `conductor inbox`, then `conductor
@@ -465,7 +490,7 @@ whether it does. The scripted rows reproduce on the current code.
 
 ### What review found
 
-This code went through seven independent reviews by fresh agents that had
+This code went through eight independent reviews by fresh agents that had
 not seen it, and each one asked for changes.
 
 - The first three each got an unsound merge past the guards through the code
@@ -493,13 +518,26 @@ not seen it, and each one asked for changes.
   could be milder than the pipeline on a file it took for a ledger) and a
   list of smaller defects: no lock, answers not tied to a question, a round
   rule the live path skipped.
+- The eighth checked the fixes for the seventh. The two holes stayed
+  closed, and so did the lock under real concurrent processes. Three of the
+  fixes were incomplete. A pull request outside a `--prs` run was acted on
+  after it was closed and reopened, because the hold was kept in a state
+  the forge could overwrite. A fixer was sent twice after Ctrl-C or a
+  timeout, because the record that it was out survived a kill and nothing
+  milder. And the ledger was read once per process, so three sentences
+  added to this file in that round were false. It also applied mutations to
+  the code and showed seven of the new tests passing with the thing they
+  were named for removed.
 
-Every reviewer input that broke an earlier version is a test. What changed
-across the rounds is where the holes were. The first three broke the core
-idea. The next three held the core under fuzzing and needed an input at the
-edge of a parser: a zero-padded number, words in another script, a head
-line inside a table. The seventh found its holes in new code around the
-graph, not in the graph.
+Every reviewer input that broke an earlier version is a test, and since the
+eighth round each fix has been removed in a scratch copy to check that a
+test then fails (21 such mutants, all caught). What changed across the
+rounds is where the holes were. The first three broke the core idea. The
+next three held the core under fuzzing and needed an input at the edge of a
+parser: a zero-padded number, words in another script, a head line inside a
+table. The seventh and eighth found their holes in new code around the
+graph, not in the graph. The fixes for the eighth have not been through a
+ninth, and on this record a ninth would be expected to find something.
 
 ## How a run is judged
 
@@ -548,11 +586,21 @@ is counted separately from a match.
   with the same memory, code will not notice.
 - **No checks counts as nothing to wait for** unless `--require-checks` is
   given. Just after a push GitHub may not have registered any check yet.
-- **A lost fixer's work is taken as found.** After a crash the conductor
-  does not know what a fixer that was out did. It reads the head again and
-  sends for a review, which is the only evidence it merges on anyway.
+- **A fixer that was cut off leaves its work as found.** The conductor does
+  not know what it did. It reads the head again and sends for a review,
+  which is the only evidence it merges on anyway.
+- **Stopping a worker means stopping its process group on this machine.** A
+  worker that detaches from the group, or that only starts work somewhere
+  else (a remote agent), is not stopped by the time limit or by Ctrl-C, and
+  the check that it is gone before the run goes on does not see it.
+- **A worker record with no start time cannot be told from a reused process
+  id.** That only happens to a record written by hand or on a system where
+  the start time cannot be read. The run then refuses to go on and says
+  which journal entry to remove.
 - **The lock is per machine.** It stops two processes on one machine driving
   one run. It does nothing for a state directory shared across machines.
+- **An answer on a simulated run need not name its question.** A bare
+  `resume <thread> --approve` answers whatever is open then.
 - **The trailer is trusted.** A reviewer whose trailer says `any` while its
   prose requires a merge commit is caught only if the model notices. Code does
   not cross-check the two, because three attempts at that failed review.

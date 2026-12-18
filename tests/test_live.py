@@ -13,6 +13,7 @@ import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
+from conductor import threads
 from conductor.cli import main
 from conductor.deciders import ReferenceDecider, call
 from conductor.graph import build_graph
@@ -80,6 +81,11 @@ class Rig:
                      "--wait-seconds", "0", "--thread", thread, "--state-dir", str(self.sd), *extra])
 
     def resume(self, *flags: str, thread: str = "t") -> int:
+        """Answer as an owner would from the inbox: with the id of the open question."""
+        answers = {"--approve", "--deny", "--hold", "--continue"}
+        if answers & set(flags) and "--question" not in flags:
+            now = threads.peek(threads.state_dir(self.sd), thread)
+            flags = ("--question", now["question_id"] or "none", *flags)
         return main(["resume", thread, "--state-dir", str(self.sd), *flags])
 
     def world(self, **kw) -> LiveWorld:

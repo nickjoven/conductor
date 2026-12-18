@@ -64,6 +64,9 @@ def check(name: str, args: dict[str, Any], prs: dict[str, dict], policy: Policy,
     if not enabled:
         return []
 
+    if pr is not None and pr.get("hold") == "outside" and name != "note_for_owner":
+        return [f"out-of-scope: {pr['key']} is outside this run. It is shown so that order can be kept, and "
+                "nothing may be done to it."]
     if pr is not None and pr["state"] in TERMINAL and name != "note_for_owner":
         return [f"{pr['key']} is {pr['state']}; nothing more may be done to it"]
 

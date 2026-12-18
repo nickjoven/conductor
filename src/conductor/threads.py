@@ -29,6 +29,7 @@ import json
 import os
 import re
 import sqlite3
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -82,23 +83,34 @@ def hold(sd: Path, thread: str):
         raise ValueError(f"a thread name is letters, digits, dash or underscore, not {thread!r}")
     fd = os.open(sd / "threads" / f"{thread}.lock", os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as e:
-            raise Busy(f"thread {thread} is being run by another process; wait for it to pause or finish") from e
+        for attempt in range(LOCK_TRIES):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as e:
+                # A reader asking whether the run is being driven holds the file for an instant. Only a lock
+                # that stays is another driver.
+                if attempt == LOCK_TRIES - 1:
+                    raise Busy(f"thread {thread} is being run by another process; wait for it to pause or "
+                               "finish") from e
+                time.sleep(0.01)
         yield
     finally:
         os.close(fd)  # closing releases the lock
 
 
+LOCK_TRIES = 30
+
+
 def running(sd: Path, thread: str) -> bool:
-    """True while some process holds the run."""
+    """True while some process holds the run. Asked with a shared lock, so
+    any number of readers can ask at once without seeing one another."""
     path = sd / "threads" / f"{thread}.lock"
     if not path.exists():
         return False
     fd = os.open(path, os.O_RDWR)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
     except OSError:
         return True
     finally:
@@ -106,11 +118,12 @@ def running(sd: Path, thread: str) -> bool:
     return False
 
 
-def question_id(question: dict[str, Any], steps: int) -> str:
-    """A short name for one open question: what is asked, and at which
-    decision of the run. The same words asked again later get another id."""
+def question_id(question: dict[str, Any], steps: int, thread: str = "") -> str:
+    """A short name for one open question: which run asks, what is asked,
+    and at which decision of the run. The same words asked again later, or
+    by another run, get another id."""
     seen = {k: v for k, v in question.items() if k != "answer_with"}
-    return hashlib.sha1(json.dumps([seen, steps], sort_keys=True, default=str).encode()).hexdigest()[:8]
+    return hashlib.sha1(json.dumps([thread, seen, steps], sort_keys=True, default=str).encode()).hexdigest()[:8]
 
 
 def thread_ids(sd: Path) -> list[str]:
@@ -138,11 +151,15 @@ def save_meta(sd: Path, thread: str, meta: dict[str, Any]) -> None:
 
 def policy_of(meta: dict[str, Any]) -> Policy:
     """The policy a run works under. A live run reads its ledger again each
-    time it is opened, so a policy the owner has since written down counts."""
+    time it is opened and each time it looks at the forge (see `keep_current`),
+    so a policy the owner has since written down, or taken away, counts."""
     if meta["kind"] == "sim":
         return BY_NAME[meta["scenario"]].policy
     ledger = Path(meta["pipeline_dir"]) / "LEDGER.md"
-    policy = parse_ledger(ledger.read_text())[0] if ledger.is_file() else Policy(unread=["the ledger is missing"])
+    try:
+        policy = parse_ledger(ledger.read_text())[0] if ledger.is_file() else Policy(unread=["the ledger is missing"])
+    except (OSError, UnicodeDecodeError) as e:
+        policy = Policy(unread=[f"the ledger could not be read ({type(e).__name__})"])
     policy.owner_approves_merges = not meta.get("unattended")
     policy.require_checks = bool(meta.get("require_checks"))
     if meta.get("max_steps"):
@@ -186,9 +203,26 @@ def open_run(sd: Path, thread: str, meta: dict[str, Any] | None = None) -> Run:
                           wait_seconds=meta.get("wait_seconds", 60),
                           worker_timeout=meta.get("worker_timeout", 3600), only=meta.get("prs") or [])
         unavailable = world.unavailable
+        keep_current(world, policy, lambda: policy_of(meta))
     graph = build_graph(world, make_decider(meta["model"]), policy, guards_enabled=meta.get("guards", True),
                         checkpointer=saver_for(sd), unavailable=unavailable)
     return Run(thread, meta, world, graph, policy)
+
+
+def keep_current(world: Any, policy: Policy, read: Any = None) -> None:
+    """Tie a world that reads GitHub to the policy it is run under.
+
+    Each time the world looks at the forge, the policy is read again into
+    the same object the graph holds (the conductor looks before every
+    decision and again inside the merge node, so a merge is judged on the
+    ledger as it is then). And the world is told which pull requests the
+    policy says must merge first, so that it looks each of them up on the
+    forge, in whatever repo, and no ledger row is taken on trust."""
+    def looked(snap: dict[str, dict]) -> list[str]:
+        if read is not None:
+            vars(policy).update(vars(read()))
+        return sorted({pred for key in snap for pred in policy.predecessors(key)} - set(snap))
+    world.on_snapshot = looked
 
 
 _reader: dict[str, Any] = {}
@@ -276,7 +310,7 @@ def peek(sd: Path, thread: str) -> dict[str, Any] | None:
            "summary": values.get("summary", ""), "prs": prs, "policy": policy, "values": values,
            "guards": meta.get("guards", True), "question": None, "question_id": "", "answers": (), "evidence": {}}
     if question is not None and state == "waiting":
-        out.update(question=question, question_id=question_id(question, values.get("steps", 0)),
+        out.update(question=question, question_id=question_id(question, values.get("steps", 0), thread),
                    answers=ANSWERS[question["kind"]], evidence=evidence(question, prs, policy))
     return out
 
@@ -399,7 +433,7 @@ def _advance(sd: Path, thread: str, meta: dict[str, Any], choice: str | None, no
         owner = recording(run.world, run.scenario.answer)
     snap = run.graph.get_state(run.config)
     asked = next((i.value for t in snap.tasks for i in t.interrupts), None)
-    qid = question_id(asked, snap.values.get("steps", 0)) if asked is not None else ""
+    qid = question_id(asked, snap.values.get("steps", 0), thread) if asked is not None else ""
     if choice is not None:
         if asked is None:
             return {"did": "no-question", "run": run, "state": dict(snap.values)}
@@ -408,6 +442,9 @@ def _advance(sd: Path, thread: str, meta: dict[str, Any], choice: str | None, no
                     "answers": ANSWERS[asked["kind"]]}
         if wanted and wanted != qid:
             return {"did": "other-question", "run": run, "question": asked, "question_id": qid,
+                    "answers": ANSWERS[asked["kind"]]}
+        if not wanted and meta["kind"] == "live":  # here a yes merges a real pull request: say which question
+            return {"did": "need-question", "run": run, "question": asked, "question_id": qid,
                     "answers": ANSWERS[asked["kind"]]}
         answer = answer_for(asked["kind"], choice, note)
         run.world.record_owner({**asked, "via": via}, answer)
@@ -429,39 +466,41 @@ def first_input(run: Run) -> dict[str, Any]:
     """What a run starts from. A simulated run starts empty. A live run starts
     from the reviews already on file for the pull requests that are open.
 
-    A pull request that one of them must merge after, and that is outside
-    the run (left out by `--prs`), is looked up on the forge all the same, so
-    the order guard works from what is true now and not from what the ledger
-    last recorded. If it is still open it is shown as held: this run sees it
-    and may not touch it."""
+    A pull request that one of them must merge after is looked up on the
+    forge even when it is outside the run (left out by `--prs`, or in a repo
+    the run was not given), so the order guard works from what is true now
+    and not from what the ledger last recorded. Outside the run it is held:
+    seen, never touched. One that cannot be looked up stays unknown, and
+    the order guard blocks on it."""
     if run.meta["kind"] == "sim":
         return {}
     pdir = Path(run.meta["pipeline_dir"])
-    ledger = pdir / "LEDGER.md"
-    rows = parse_ledger(ledger.read_text())[1] if ledger.is_file() else []
-    world, policy = run.world, run.policy
-    snap = world.snapshot()
-    repos = {r.lower() for r in run.meta["repos"]}
-    outside = sorted({pred for key in snap for pred in policy.predecessors(key)
-                      if pred not in snap and pred.split("#")[0] in repos})
-    for pred in outside:
-        world.watch(pred)
-    if outside:
-        snap = world.snapshot()
-    scope = {k: v for k, v in snap.items() if k not in outside}
-    seed = seed_from_records(scope, policy, rows, pdir)
-    for pred in outside:
-        if pred in snap:  # what the forge says now, whatever the ledger says
-            seed[pred] = outside_run(pred, snap[pred])
+    seed = seed_from_snapshot(run.world.snapshot(), pdir)
     return {"prs": seed} if seed else {}
 
 
+def seed_from_snapshot(snap: dict[str, dict], pipeline_dir: Path | None) -> dict[str, dict]:
+    """PR records from one look at the forge by a world set up with
+    `keep_current`: the reviews on file for what is in the run, and a held
+    record for what is outside it."""
+    seed = seed_from_records({k: v for k, v in snap.items() if not v.get("outside")}, pipeline_dir)
+    for key, now in snap.items():
+        if now.get("outside"):
+            seed[key] = outside_run(key, now)
+        elif key not in seed and now["state"] != "open":  # a predecessor in the run's repos, merged or closed
+            seed[key] = new_pr(key, now)
+    return seed
+
+
 def outside_run(key: str, now: dict[str, Any]) -> dict[str, Any]:
-    """The record for a pull request this run can see and may not act on."""
+    """The record for a pull request this run can see and may not act on.
+    The hold is kept apart from the state (see `graph.refresh`), so it is
+    still there if the pull request is closed and opened again."""
     pr = new_pr(key, now)
+    pr["hold"] = "outside"
+    pr["notes"].append("outside this run: it is not among the pull requests the run may act on")
     if pr["state"] == "open":
         pr["state"] = "held"
-        pr["notes"].append("outside this run: it was not among the pull requests the run was limited to")
     return pr
 
 
@@ -501,21 +540,18 @@ def plan(pipeline_dir: Path | None, owner: str, repos: list[str], model: str = "
     from .evals import propose
     from .world import GhWorld
     ledger = pipeline_dir / "LEDGER.md" if pipeline_dir else None
-    policy, rows = parse_ledger(ledger.read_text()) if ledger and ledger.is_file() else (Policy(), [])
-    world = GhWorld(owner, repos)
-    everything = world.snapshot()
-    snap = {k: v for k, v in everything.items() if k in only} if only else everything
+    policy = parse_ledger(ledger.read_text())[0] if ledger and ledger.is_file() else Policy()
+    world = GhWorld(owner, repos, only=only)
+    keep_current(world, policy)
+    snap = world.snapshot()
     world.snapshot = lambda: snap  # type: ignore[method-assign]  # one reading of GitHub for the whole plan
-    out: dict[str, Any] = {"open": len(snap), "unread": policy.unread, "proposed": None, "owner_pause": "",
+    mine = [k for k, v in snap.items() if not v.get("outside") and v["state"] == "open"]
+    out: dict[str, Any] = {"open": len(mine), "unread": policy.unread, "proposed": None, "owner_pause": "",
                            "owner_pause_reason": "", "blocked": [], "why": "", "standing": {}, "prs": {},
                            "policy": policy}
-    if not snap:
+    if not mine:
         return out
-    seed = seed_from_records(snap, policy, rows, pipeline_dir)
-    for key in snap:  # a predecessor left out by `only` and still open is seen, and may not be touched
-        for pred in policy.predecessors(key):
-            if pred not in snap and pred in everything:
-                seed[pred] = outside_run(pred, everything[pred])
+    seed = seed_from_snapshot(snap, pipeline_dir)
     got = propose(world, policy, make_decider(model), seed)
     out.update(proposed={"tool": got["tool"], "args": got["args"]}, owner_pause=got["gate"],
                owner_pause_reason=got["gate_reason"], blocked=got["blocked"], why=got["reasoning"], prs=got["prs"],
@@ -523,11 +559,9 @@ def plan(pipeline_dir: Path | None, owner: str, repos: list[str], model: str = "
     return out
 
 
-def seed_from_records(snap: dict[str, dict], policy: Policy, rows: list[dict], pipeline_dir: Path | None) -> dict:
-    """PR records for a run on a real pipeline, from what is already on file:
-    each open PR with its recorded reviews, and each predecessor the ledger
-    records as merged or closed. A predecessor that appears nowhere stays
-    unknown, and the order guard blocks on it."""
+def seed_from_records(snap: dict[str, dict], pipeline_dir: Path | None) -> dict:
+    """PR records for a run on a real pipeline, from what is already on
+    file: each pull request in the snapshot with its recorded reviews."""
     seed: dict[str, dict] = {}
     recorded: dict[str, list[dict]] = {}
     reviews_dir = pipeline_dir / "reviews" if pipeline_dir else None
@@ -536,10 +570,4 @@ def seed_from_records(snap: dict[str, dict], policy: Policy, rows: list[dict], p
             recorded.setdefault(rv["key"], []).append(rv)
     for key, reviews in recorded.items():
         seed.update(seed_from_reviews(snap[key], reviews))
-    by_key = {r["key"]: r for r in rows}
-    for key in snap:
-        for pred in policy.predecessors(key):
-            row = by_key.get(pred)
-            if pred not in snap and row and row["state"] in ("merged", "closed"):
-                seed[pred] = new_pr(pred, {"repo": row["repo"], "number": row["number"], "state": row["state"]})
     return seed

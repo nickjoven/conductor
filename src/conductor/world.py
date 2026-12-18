@@ -310,6 +310,9 @@ class SimWorld:
         return result
 
 
+VIEW_FIELDS = "number,state,headRefName,headRefOid,statusCheckRollup,title"
+
+
 class GhWorld:
     """GitHub, read through the `gh` CLI. Observation only.
 
@@ -318,9 +321,19 @@ class GhWorld:
     that acts is `live.LiveWorld`.
     """
 
-    def __init__(self, owner: str, repos: list[str], runner: Any = None):
+    def __init__(self, owner: str, repos: list[str], runner: Any = None, only: list[str] | None = None):
         self.owner, self.repos = owner, repos
         self.runner = runner or self._gh
+        self.only = sorted({k.lower() for k in only or []})  # if given, the run is limited to these
+        self.tracked: list[str] = []  # PR keys in scope that this world has seen open
+        self.watched: list[str] = []  # PR keys it must see for the sake of order
+        # Told the in-scope snapshot, answers with further keys to watch (the predecessors the policy names).
+        self.on_snapshot: Any = None
+
+    def in_scope(self, key: str) -> bool:
+        """Whether this run may act on the pull request: its repo is one of
+        the run's, and if the run was limited to some, it is one of those."""
+        return key.partition("#")[0] in {r.lower() for r in self.repos} and (not self.only or key in self.only)
 
     @staticmethod
     def _gh(args: list[str]) -> str:
@@ -338,6 +351,48 @@ class GhWorld:
         return proc.stdout
 
     def snapshot(self) -> dict[str, dict[str, Any]]:
+        """The pull requests in scope that are open, the present state of any
+        seen open earlier (so one that was merged or closed is seen as such
+        and does not vanish), and every pull request the policy says one of
+        them must merge after, wherever it is. One outside the scope is
+        marked `outside`: seen, not to be touched. One that cannot be viewed
+        is left out, and the guards treat what they cannot see as unknown."""
+        out = {k: v for k, v in self._open().items() if self.in_scope(k)}
+        changed = [k for k in sorted(out) if k not in self.tracked]
+        self.tracked.extend(changed)
+        for key in self.tracked:
+            if key not in out:
+                try:
+                    out[key] = self._view(key)
+                except RuntimeError:
+                    pass
+        if self.on_snapshot:
+            more = [k for k in self.on_snapshot(dict(out)) if k not in self.watched and k not in self.tracked]
+            self.watched.extend(more)
+            changed += more
+        for key in self.watched:
+            if key not in out:
+                try:
+                    out[key] = {**self._view(key), **({} if self.in_scope(key) else {"outside": True})}
+                except RuntimeError:
+                    pass
+        if changed:
+            self._save()
+        return out
+
+    def _save(self) -> None:
+        pass
+
+    def _view(self, key: str) -> dict[str, Any]:
+        repo, _, number = key.partition("#")
+        raw = self.runner(["pr", "view", number, "--repo", f"{self.owner}/{repo}", "--json", VIEW_FIELDS])
+        pr = json.loads(raw)
+        state = {"MERGED": "merged", "CLOSED": "closed"}.get((pr.get("state") or "").upper(), "open")
+        return {"repo": repo, "number": int(number), "branch": pr.get("headRefName", ""), "state": state,
+                "head": pr.get("headRefOid", ""), "ci": ci_status(pr.get("statusCheckRollup") or []),
+                "note": pr.get("title", "")}
+
+    def _open(self) -> dict[str, dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
         for repo in self.repos:
             raw = self.runner(["pr", "list", "--repo", f"{self.owner}/{repo}", "--state", "open", "--limit", "1000",

@@ -55,7 +55,7 @@ def report(run: threads.Run, state: dict[str, Any]) -> int:
     if q:
         print(f"\nPAUSED for the owner ({q['kind']}): "
               + json.dumps({k: v for k, v in q.items() if k not in ("kind", "answer_with")}))
-        qid = threads.question_id(q, state.get("steps", 0))
+        qid = threads.question_id(q, state.get("steps", 0), run.thread)
         print(f"\nanswer with: {answer_cmd(run.thread, q, qid)}\nsee the evidence with: conductor inbox")
         return 0
     if run.scenario is None:
@@ -80,7 +80,7 @@ def as_json(run: threads.Run, state: dict[str, Any]) -> dict[str, Any]:
     q = question_of(state)
     out: dict[str, Any] = {"thread": run.thread, "kind": run.meta["kind"],
                            "state": "waiting" if q else state.get("status"), "question": q,
-                           "question_id": threads.question_id(q, state.get("steps", 0)) if q else "",
+                           "question_id": threads.question_id(q, state.get("steps", 0), run.thread) if q else "",
                            "answers": list(ANSWERS[q["kind"]]) if q else [], "steps": state.get("steps", 0),
                            "blocks": state.get("blocks", 0), "summary": state.get("summary", ""),
                            "prs": {k: {f: p[f] for f in ("state", "head", "ci", "merged_method")}
@@ -156,11 +156,14 @@ def cmd_resume(a: argparse.Namespace) -> int:
     if did == "no-question":
         return refuse(f"thread {a.thread} has no open question, so --{choice} answers nothing and the run was left "
                       f"as it is. To pick the run up where it stopped: conductor resume {a.thread}")
-    if did in ("wrong-answer", "other-question"):
+    if did in ("wrong-answer", "other-question", "need-question"):
         q = got["question"]
         shown = json.dumps({k: v for k, v in q.items() if k not in ("kind", "answer_with")})
         first = (f"the open question is not {a.question}. It is now {got['question_id']}, a {q['kind']}: {shown}"
-                 if did == "other-question" else f"the open question is a {q['kind']}: {shown}")
+                 if did == "other-question" else
+                 f"on a live run an answer must name the question it is for, and nothing was changed. The open "
+                 f"question is a {q['kind']}: {shown}" if did == "need-question" else
+                 f"the open question is a {q['kind']}: {shown}")
         return refuse(f"{first}\nanswer it with: {answer_cmd(a.thread, q, got['question_id'])}")
     run, state = got["run"], got["state"]
     if quiet:

@@ -132,14 +132,22 @@ def board(prs: dict[str, dict], policy: Policy) -> str:
 
 
 def refresh(prs: dict[str, dict], snap: dict[str, dict[str, Any]]) -> None:
-    """Bring the conductor's records up to date with what the forge shows."""
+    """Bring the conductor's records up to date with what the forge shows.
+
+    A hold is kept apart from the state, so it outlives whatever the forge
+    does: a pull request the owner held, or one outside the run, that is
+    closed and opened again is still held."""
     for key, now in snap.items():
         pr = prs.setdefault(key, new_pr(key, now))
         pr.setdefault("brief", now.get("note", ""))
         for f in ("head", "ci", "branch"):
             pr[f] = now.get(f, pr[f])
-        if not (pr["state"] == "held" and now.get("state") == "open"):
-            pr["state"] = now.get("state", pr["state"])
+        if now.get("outside"):  # the world says this run may see it and not touch it
+            pr["hold"] = "outside"
+        elif pr["state"] == "held":
+            pr.setdefault("hold", "owner")
+        state = now.get("state", pr["state"])
+        pr["state"] = "held" if state == "open" and pr.get("hold") else state
 
 
 def op_id(state: "State") -> str:
@@ -321,7 +329,7 @@ def build_graph(world: World, decider: Decider, policy: Policy, *, guards_enable
         if pr.get("asked") == _standing(prs, a["pr"]):
             # The owner said to continue, nothing has happened since, and a question about this PR is back.
             # Asking again would only repeat it, however it is worded, so the PR is held for the owner.
-            pr["state"] = "held"
+            pr["state"], pr["hold"] = "held", "owner"
             return {"prs": prs, "result": f"{a['pr']} is now on hold. The owner already said 'continue' on it and "
                                           "no pull request has changed since, so they were not asked again.",
                     "log": [{"kind": "escalation", "pr": a["pr"], "decision": "hold", "repeat": True}]}
@@ -336,7 +344,7 @@ def build_graph(world: World, decider: Decider, policy: Policy, *, guards_enable
             said = "continue; one more review round is allowed"
         else:
             decision = "hold"
-            prs[a["pr"]]["state"] = "held"
+            prs[a["pr"]].update(state="held", hold="owner")
             said = "put it on hold; do nothing more to it"
         return {"prs": prs, "result": f"The owner answered on {a['pr']}: {said}. {_note(answer)}",
                 "log": [{"kind": "escalation", "pr": a["pr"], "decision": decision, "question": a["question"],
