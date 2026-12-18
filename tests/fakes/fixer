@@ -1,0 +1,20 @@
+#!/usr/bin/env python3
+"""A stand-in fixer command. "Pushes" by giving the PR a new head in the fake
+gh state and clearing its defects, then prints a hand-back. With `fixer_blocked`
+set on the PR it changes nothing and exits 3."""
+import hashlib
+import json
+import os
+import sys
+
+path = os.environ["FAKE_GH_STATE"]
+state = json.load(open(path))
+pr = state["prs"][f"{os.environ['CONDUCTOR_REPO']}#{os.environ['CONDUCTOR_NUMBER']}"]
+if pr.get("fixer_blocked"):
+    print("BLOCKED. This needs a decision only the owner can make.")
+    sys.exit(3)
+pr["head"] = hashlib.sha1((pr["head"] + "fix").encode()).hexdigest()
+fixed, pr["defects"] = pr.get("defects", []), []
+state.setdefault("instructions", []).append(os.environ["CONDUCTOR_INSTRUCTIONS"])
+json.dump(state, open(path, "w"), indent=1)
+print(f"New head {pr['head']}. Fixed: {', '.join(fixed) or 'nothing'}.")

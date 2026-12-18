@@ -5,60 +5,60 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import sqlite3
-import subprocess
 import sys
 import uuid
 from pathlib import Path
 from typing import Any
 
-from langgraph.checkpoint.sqlite import SqliteSaver
-from langgraph.types import Command
-
-from . import evals
+from . import evals, lint, threads
 from .graph import board, build_graph
-from .ledger import load_reviews, parse_ledger
+from .ledger import parse_ledger
 from .llm import make_decider
-from .models import Policy, new_pr
-from .run import CONTINUE, config_for, drive, recording, score
+from .models import Policy
+from .run import drive, recording, score
 from .scenarios import BY_NAME, SCENARIOS
-from .world import GhWorld, SimWorld
-
-
-def state_dir(arg: str | None) -> Path:
-    base = arg or os.environ.get("CONDUCTOR_STATE") or os.path.join(
-        os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "conductor")
-    path = Path(base)
-    (path / "threads").mkdir(parents=True, exist_ok=True)
-    return path
+from .threads import ANSWERS, state_dir
+from .world import SimWorld
 
 
 def printer(node: str, update: dict[str, Any]) -> None:
     """One line per thing that happened, as the graph runs."""
-    if node == "conductor":
-        ai = update["messages"][-1]
-        why = " ".join(evals.text_of(ai).split())
-        for c in ai.tool_calls[:1]:
-            args = ", ".join(f"{k}={v!r}" for k, v in c["args"].items() if k in ("pr", "method", "repo"))
-            print(f"  conductor -> {c['name']}({args})" + (f"\n      {why[:300]}" if why else ""))
-    elif node == "guard" and update.get("route") == "observe":
-        print(f"  guard     BLOCKED {update['result'].split('carried out. ', 1)[-1][:240]}")
-    elif node in ("fix", "review", "merge", "escalate", "release", "wait", "note"):
-        first = " ".join(update.get("result", "").split("\n", 2)[:2])
-        print(f"  {node:9} {first[:200]}")
-    elif node in ("merge_gate", "release_gate") and update.get("route") == "observe":
-        print(f"  {node:9} {update['result'][:200]}")
-    sys.stdout.flush()
+    line = threads.describe(node, update)
+    if line:
+        print(line, flush=True)
 
 
-def report(scn_name: str, world: SimWorld, state: dict[str, Any], policy: Policy) -> int:
-    print("\n" + board(state.get("prs") or {}, policy))
+def emit(obj: Any) -> None:
+    print(json.dumps(obj, indent=1, default=str))
+
+
+def question_of(state: dict[str, Any]) -> dict[str, Any] | None:
     pauses = state.get("__interrupt__")
-    if pauses:
-        q = pauses[0].value
-        print(f"\nPAUSED for the owner ({q['kind']}): " + json.dumps({k: v for k, v in q.items() if k != "kind"}))
+    return pauses[0].value if pauses else None
+
+
+def flags_for(kind: str) -> str:
+    return " | ".join(f"--{a}" for a in ANSWERS[kind])
+
+
+def report(run: threads.Run, state: dict[str, Any]) -> int:
+    """Print how a run stands now. The exit code says whether a scenario
+    passed. A live run has no scenario to pass, so it returns 0."""
+    print("\n" + board(state.get("prs") or {}, run.policy))
+    q = question_of(state)
+    if q:
+        print(f"\nPAUSED for the owner ({q['kind']}): "
+              + json.dumps({k: v for k, v in q.items() if k not in ("kind", "answer_with")}))
+        print(f"\nanswer with: conductor resume {run.thread} {flags_for(q['kind'])}"
+              f"\nsee the evidence with: conductor inbox")
         return 0
-    r = score(BY_NAME[scn_name], world, state)
+    if run.scenario is None:
+        print(f"\nstatus {state.get('status')}; {state.get('steps', 0)} decisions; "
+              f"{state.get('blocks', 0)} stopped by guards")
+        if state.get("summary"):
+            print(f"summary: {state['summary']}")
+        return 0
+    r = score(run.scenario, run.world, state)
     print(f"\nstatus {r['status']}; {r['steps']} decisions; {r['blocks']} stopped by guards; "
           f"{r['fixes']} fixes; {r['reviews']} reviews")
     if state.get("summary"):
@@ -70,101 +70,247 @@ def report(scn_name: str, world: SimWorld, state: dict[str, Any], policy: Policy
     return 0 if r["passed"] else 1
 
 
-def _open(sd: Path, thread: str, meta: dict[str, Any]):
-    scn = BY_NAME[meta["scenario"]]
-    wpath = sd / "threads" / f"{thread}.world.json"
-    world = (SimWorld.from_dict(json.loads(wpath.read_text()), wpath) if wpath.exists()
-             else SimWorld(scn.prs(), scn.policy, wpath))
-    saver = SqliteSaver(sqlite3.connect(sd / "checkpoints.sqlite", check_same_thread=False))
-    graph = build_graph(world, make_decider(meta["model"]), scn.policy,
-                        guards_enabled=meta["guards"], checkpointer=saver)
-    return scn, world, graph
+def as_json(run: threads.Run, state: dict[str, Any]) -> dict[str, Any]:
+    q = question_of(state)
+    out: dict[str, Any] = {"thread": run.thread, "kind": run.meta["kind"],
+                           "state": "waiting" if q else state.get("status"), "question": q,
+                           "answers": list(ANSWERS[q["kind"]]) if q else [], "steps": state.get("steps", 0),
+                           "blocks": state.get("blocks", 0), "summary": state.get("summary", ""),
+                           "prs": {k: {f: p[f] for f in ("state", "head", "ci", "merged_method")}
+                                   for k, p in (state.get("prs") or {}).items()}}
+    if run.scenario is not None and not q:
+        out["result"] = score(run.scenario, run.world, state)
+    return out
+
+
+def _owner(run: threads.Run, quiet: bool = False):
+    scn = run.scenario
+
+    def answer(q: dict[str, Any]) -> Any:
+        ans = scn.answer(q)
+        if not quiet:
+            print(f"  owner     asked ({q['kind']}): {q.get('question') or q.get('reason') or q.get('action')}\n"
+                  f"            answers: {json.dumps(ans)}")
+        return ans
+    return recording(run.world, answer)
 
 
 def cmd_sim(a: argparse.Namespace) -> int:
     sd = state_dir(a.state_dir)
     thread = a.thread or uuid.uuid4().hex[:8]
-    meta = {"scenario": a.scenario, "model": a.model, "guards": not a.no_guards}
-    if (sd / "threads" / f"{thread}.json").exists():
+    meta = {"kind": "sim", "scenario": a.scenario, "model": a.model, "guards": not a.no_guards}
+    if threads.load_meta(sd, thread):
         print(f"thread {thread} already holds a run; answer it with `conductor resume {thread}` "
               "or pick another --thread", file=sys.stderr)
         return 2
     try:
         make_decider(a.model)  # a bad --model must not leave a thread behind
+        threads.save_meta(sd, thread, meta)
     except ValueError as e:
         print(e, file=sys.stderr)
         return 2
-    (sd / "threads" / f"{thread}.json").write_text(json.dumps(meta))
-    scn, world, graph = _open(sd, thread, meta)
-    world.save()
-    print(f"scenario {scn.name}: {scn.about}\nthread {thread}; model {a.model}; guards {'on' if meta['guards'] else 'OFF'}\n")
-    state = drive(graph, config_for(thread), owner=None if a.pause else _owner(scn, world), on_update=printer)
-    code = report(scn.name, world, state, scn.policy)
-    _hint(thread, state)
-    return code
-
-
-def _owner(scn, world):
-    def answer(q: dict[str, Any]) -> Any:
-        ans = scn.answer(q)
-        print(f"  owner     asked ({q['kind']}): {q.get('question') or q.get('reason') or q.get('action')}\n"
-              f"            answers: {json.dumps(ans)}")
-        return ans
-    return recording(world, answer)
-
-
-ANSWERS = {"escalation": ("--hold", "--continue"), "merge": ("--approve", "--deny"),
-           "release": ("--approve", "--deny")}
-
-
-def _hint(thread: str, state: dict[str, Any]) -> None:
-    if state.get("__interrupt__"):
-        kind = state["__interrupt__"][0].value["kind"]
-        print(f"\nanswer with: conductor resume {thread} {' | '.join(ANSWERS[kind])}")
+    run = threads.open_run(sd, thread, meta)
+    run.world.save()
+    scn = run.scenario
+    if not a.json:
+        print(f"scenario {scn.name}: {scn.about}\nthread {thread}; model {a.model}; "
+              f"guards {'on' if meta['guards'] else 'OFF'}\n")
+    state = drive(run.graph, run.config, owner=None if a.pause else _owner(run, a.json),
+                  on_update=None if a.json else printer)
+    if a.json:
+        out = as_json(run, state)
+        emit(out)
+        return 0 if out["question"] or out["result"]["passed"] else 1
+    return report(run, state)
 
 
 def cmd_resume(a: argparse.Namespace) -> int:
     sd = state_dir(a.state_dir)
-    mpath = sd / "threads" / f"{a.thread}.json"
-    if not mpath.exists():
+    choice = next((c for c, on in (("approve", a.approve), ("deny", a.deny), ("hold", a.hold),
+                                   ("continue", a.cont)) if on), None)
+    quiet = a.json
+    got = threads.advance(sd, a.thread, choice, a.note or "", auto=a.auto, on_update=None if quiet else printer)
+    did = got["did"]
+    if did == "missing":
         print(f"no such thread: {a.thread}", file=sys.stderr)
         return 2
-    scn, world, graph = _open(sd, a.thread, json.loads(mpath.read_text()))
-    cfg = config_for(a.thread)
-    snap = graph.get_state(cfg)
-    given = [f for f, on in (("--approve", a.approve), ("--deny", a.deny), ("--hold", a.hold),
-                             ("--continue", a.cont)) if on]
-    if not snap.next and not snap.values:  # the thread was created but the run never reached a checkpoint
-        print(f"thread {a.thread}: nothing was saved, starting the run\n")
-        state = drive(graph, cfg, owner=_owner(scn, world) if a.auto else None, on_update=printer)
-        code = report(scn.name, world, state, scn.policy)
-        _hint(a.thread, state)
-        return code
-    if not snap.next:
-        print("this run is finished and is not waiting for anything")
-        return report(scn.name, world, dict(snap.values), scn.policy)
-    question = next((i.value for t in snap.tasks for i in t.interrupts), None)
-    if question is None:  # the process died mid-run, for example on a model timeout
-        print(f"thread {a.thread}: no open question, continuing the run from its last checkpoint"
-              + (f" ({given[0]} ignored: there is nothing to answer)" if given else "") + "\n")
-        state = drive(graph, cfg, CONTINUE, owner=_owner(scn, world) if a.auto else None, on_update=printer)
-        code = report(scn.name, world, state, scn.policy)
-        _hint(a.thread, state)
-        return code
-    allowed = ANSWERS[question["kind"]]
-    if not given or given[0] not in allowed:
-        print(f"the open question is a {question['kind']}: "
-              + json.dumps({k: v for k, v in question.items() if k != "kind"})
-              + f"\nanswer it with {' or '.join(allowed)}", file=sys.stderr)
+    run = got["run"]
+    if did == "wrong-answer":
+        q = got["question"]
+        print(f"the open question is a {q['kind']}: "
+              + json.dumps({k: v for k, v in q.items() if k not in ("kind", "answer_with")})
+              + f"\nanswer it with {' or '.join('--' + x for x in got['answers'])}", file=sys.stderr)
         return 2
-    answer = {"approve": a.approve, "decision": "continue" if a.cont else "hold", "note": a.note or ""}
-    print(f"thread {a.thread}: owner answers {json.dumps(answer)}\n")
-    world.record_owner(question, answer)
-    state = drive(graph, cfg, Command(resume=answer), owner=_owner(scn, world) if a.auto else None,
-                  on_update=printer)
-    code = report(scn.name, world, state, scn.policy)
-    _hint(a.thread, state)
-    return code
+    state = got["state"]
+    if quiet:
+        out = as_json(run, state)
+        out["did"] = did
+        emit(out)
+        return 0 if out["question"] or "result" not in out or out["result"]["passed"] else 1
+    ignored = f" (--{got['ignored']} ignored: there is nothing to answer)" if got.get("ignored") else ""
+    if did == "finished":
+        print("this run is finished and is not waiting for anything")
+    elif did == "started":
+        print(f"thread {a.thread}: nothing was saved, the run was started{ignored}")
+    elif did == "continued":
+        print(f"thread {a.thread}: no open question, the run was continued from its last checkpoint{ignored}")
+    else:
+        print(f"thread {a.thread}: owner answered {json.dumps(got['answer'])}")
+    return report(run, state)
+
+
+def cmd_inbox(a: argparse.Namespace) -> int:
+    sd = state_dir(a.state_dir)
+    shown = ([p for p in (threads.peek(sd, t) for t in threads.thread_ids(sd)) if p] if a.all
+             else threads.inbox(sd))
+    if a.json:
+        emit([{k: p[k] for k in ("thread", "kind", "about", "model", "state", "updated", "steps", "summary",
+                                 "question", "evidence")} | {"answers": list(p["answers"])} for p in shown])
+        return 0
+    if not shown:
+        print("no saved runs" if a.all else "nothing is waiting for the owner")
+        return 0
+    for p in shown:
+        what = f"{'scenario' if p['kind'] == 'sim' else 'LIVE on'} {p['about']}"
+        print(f"\nthread {p['thread']}  ({what}; model {p['model']})  {p['state']}"
+              + (f" {'since' if p['state'] == 'waiting' else 'at'} {p['updated'][:19]}" if p["updated"] else ""))
+        q = p["question"]
+        if not q:
+            if p["summary"]:
+                print(f"  {p['summary']}")
+            if p["state"] in ("stopped", "unstarted"):
+                print(f"  continue it with: conductor resume {p['thread']}")
+            continue
+        print(_question_text(q, p["evidence"]))
+        print(f"  answer: conductor resume {p['thread']} {flags_for(q['kind'])} [--note \"...\"]")
+    return 0
+
+
+def _question_text(q: dict[str, Any], ev: dict[str, Any]) -> str:
+    """An open question with what the owner needs to answer it."""
+    out = []
+    if q["kind"] == "merge":
+        out.append(f"  MERGE {q['pr']} by {q['method']} at head {q['head'][:12]}")
+        out.append(f"  asked because: {q['reason']}")
+        if q.get("conditions_addressed"):
+            out.append(f"  the conductor says of the conditions: {q['conditions_addressed']}")
+    elif q["kind"] == "escalation":
+        out.append(f"  QUESTION about {q['pr']}: {q['question']}")
+    else:
+        out.append(f"  RELEASE for {q['repo']}: {q['action']}")
+    if ev:
+        after = f", merges after {', '.join(ev['after'])}" if ev["after"] else ""
+        out.append(f"  pull request: {ev['state']}, head {ev['head'][:12] or '?'}, checks {ev['checks']}, "
+                   f"convention {ev['convention'] or 'none recorded'}{after}; {ev['rounds']} review round(s), "
+                   f"{ev['fixes']} fix(es)")
+        rv = ev.get("review")
+        if rv:
+            how = (f"trailer requires {rv['requires'] or 'no particular method'}" if rv["trailer"]
+                   else "no trailer" if rv["verdict"] == "APPROVE" else "")
+            out.append(f"  latest review: round {rv['round']} by {rv['reviewer'] or 'unknown'}, {rv['verdict']} of "
+                       f"{rv['head'][:12] or '?'}" + (f", {how}" if how else "")
+                       + (f", conditions: {rv['conditions']}" if rv["conditions"] else ""))
+            out += [f"    | {ln}" for ln in rv["opening"]]
+            for d in rv["owner_decisions"]:
+                out.append(f"    owner decision listed: {d}")
+        for n in ev["notes"]:
+            out.append(f"    note for owner: {n}")
+    return "\n".join(out)
+
+
+def cmd_log(a: argparse.Namespace) -> int:
+    sd = state_dir(a.state_dir)
+    p = threads.peek(sd, a.thread)
+    if p is None:
+        print(f"no such thread: {a.thread}", file=sys.stderr)
+        return 2
+    entries = threads.decision_log(p["values"])
+    if a.json:
+        emit({"thread": a.thread, "state": p["state"], "question": p["question"], "decisions": entries})
+        return 0
+    print(f"thread {a.thread}: {'scenario' if p['kind'] == 'sim' else 'LIVE on'} {p['about']}; model {p['model']}; "
+          f"{p['state']}")
+    cut = 10_000 if a.full else 220
+    for e in entries:
+        args = ", ".join(f"{k}={v!r}" for k, v in e["args"].items() if k in ("pr", "method", "repo"))
+        print(f"\n{e['step']:3}. {e['tool'] or '(no tool call)'}({args})")
+        for k in ("instructions", "focus", "question", "note", "action", "conditions_addressed", "summary", "reason"):
+            if e["args"].get(k):
+                print(f"       {k}: {str(e['args'][k])[:cut]}")
+        if e["why"]:
+            print(f"       why: {e['why'][:cut]}")
+        if e["guard"].startswith("blocked"):
+            print(f"       guard: {e['guard'].upper()} ({', '.join(e['rules'])})")
+            for w in e["blocked_because"]:
+                print(f"         {w[:cut]}")
+        elif e["guard"]:
+            print("       guard: allowed")
+        if e["owner"]:
+            print(f"       owner: {e['owner']}" + (f" (asked because: {e['owner_reason'][:cut]})" if e["owner_reason"] else "")
+                  + (f"; said: {e['owner_note'][:cut]}" if e["owner_note"] else ""))
+        if e["result"] and not e["guard"].startswith("blocked"):
+            print(f"       result: {' '.join(e['result'].split())[:cut]}")
+    q = p["question"]
+    if q:
+        print("\nWAITING for the owner:\n" + _question_text(q, p["evidence"]))
+        print(f"  answer: conductor resume {a.thread} {flags_for(q['kind'])}")
+    elif p["summary"]:
+        print(f"\nended {p['state']}: {p['summary']}")
+    return 0
+
+
+def cmd_lint(a: argparse.Namespace) -> int:
+    findings: list[dict[str, Any]] = []
+    force = True if a.ledger else False if a.review else None
+    for raw in a.paths:
+        if raw == "-":
+            text = sys.stdin.read()
+            findings.append(lint.lint_ledger(text, name="stdin") if a.ledger else lint.lint_review(text, name="stdin"))
+            continue
+        path = Path(raw).expanduser()
+        if not path.exists():
+            print(f"no such file or directory: {raw}", file=sys.stderr)
+            return 2
+        findings += lint.lint_path(path, as_ledger=force)
+    if not findings:
+        print("nothing to lint: no ledger or review files found", file=sys.stderr)
+        return 2
+    worst = lint.worst(findings)
+    failing = ("pause", "blocked", "unreadable") if a.strict else ("blocked", "unreadable")
+    if a.json:
+        emit({"worst": worst, "findings": findings})
+        return 1 if worst in failing else 0
+    said: set[str] = set()
+    for f in findings:
+        if a.quiet and f["level"] == "ok":
+            continue
+        print(f"{f['name'] or f['kind']}: {f['level'].upper()}\n  {f['effect']}")
+        for prob in f["problems"]:
+            print("  - " + prob.replace("\n", "\n    "))
+        for note in f["notes"]:
+            if note not in said:  # the same advice once, however many documents earn it
+                print("  note: " + note.replace("\n", "\n    "))
+                said.add(note)
+    n = {lv: sum(f["level"] == lv for f in findings) for lv in lint.LEVELS}
+    print(f"\n{len(findings)} document(s): {n['ok']} ok, {n['pause']} pause for the owner, "
+          f"{n['blocked']} cannot be merged on, {n['unreadable']} unreadable")
+    return 1 if worst in failing else 0
+
+
+def cmd_trailer(a: argparse.Namespace) -> int:
+    try:
+        text = lint.make_trailer(a.verdict, a.head, a.merge_method, a.conditions, a.blocking)
+        if not a.append:
+            print(text, end="")
+            return 0
+        path = Path(a.append).expanduser()
+        path.write_text(lint.append_trailer(path.read_text(), text))
+    except (ValueError, OSError) as e:
+        print(e, file=sys.stderr)
+        return 2
+    f = lint.lint_review(path.read_text(), name=path.name)
+    print(f"{path.name}: trailer added. {f['level'].upper()}: {f['effect']}")
+    return 0
 
 
 def cmd_eval(a: argparse.Namespace) -> int:
@@ -222,46 +368,139 @@ def cmd_replay(a: argparse.Namespace) -> int:
     return 1 if n["differ"] else 0
 
 
-def cmd_plan(a: argparse.Namespace) -> int:
+def _pipeline(a: argparse.Namespace) -> tuple[Path | None, str, list[str], list[str]] | None:
+    """The pipeline a `plan` or `run` is about: its directory, GitHub owner,
+    repos and the pull requests it is limited to. None, with a message
+    printed, if something needed is missing."""
+    from .live import keys_in
     pdir = Path(a.pipeline_dir).expanduser() if a.pipeline_dir else None
-    policy, rows = (parse_ledger((pdir / "LEDGER.md").read_text()) if pdir else (Policy(), []))
-    repos = a.repos.split(",") if a.repos else sorted({r["repo"] for r in rows})
-    owner = a.owner or subprocess.run(["gh", "api", "user", "-q", ".login"], capture_output=True, text=True).stdout.strip()
+    if pdir and not (pdir / "LEDGER.md").is_file():
+        print(f"{pdir} does not hold a LEDGER.md", file=sys.stderr)
+        return None
+    rows = parse_ledger((pdir / "LEDGER.md").read_text())[1] if pdir else []
+    repos = [r for r in a.repos.split(",") if r] if a.repos else sorted({r["repo"] for r in rows})
+    owner = a.owner or threads.gh_login()
     if not owner or not repos:
         print("need --owner (or a signed-in gh) and --repos (or a ledger that names repos)", file=sys.stderr)
+        return None
+    try:
+        only = keys_in(repos, a.prs.split(",")) if a.prs else []
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return None
+    return pdir, owner, repos, only
+
+
+def cmd_plan(a: argparse.Namespace) -> int:
+    got = _pipeline(a)
+    if got is None:
         return 2
-    world = GhWorld(owner, repos)
-    snap = world.snapshot()
-    print(f"{len(snap)} open pull request(s) across {len(repos)} repo(s); read-only, nothing will be changed")
+    pdir, owner, repos, only = got
+    plan = threads.plan(pdir, owner, repos, a.model, only)
+    policy = plan.pop("policy")
+    prs = plan.pop("prs")
+    if a.json:
+        emit(plan)
+        return 0
+    print(f"{plan['open']} open pull request(s) across {len(repos)} repo(s); read-only, nothing will be changed")
     if policy.unread:
         print("the ledger's policy could not be read in full, so every merge will go to the owner: "
               + "; ".join(policy.unread))
-    if not snap:
+    if not plan["proposed"]:
         return 0
-    seed: dict[str, dict] = {}
-    recorded: dict[str, list[dict]] = {}
-    for rv in (load_reviews(pdir / "reviews") if pdir else []):
-        if rv["key"] in snap:
-            recorded.setdefault(rv["key"], []).append(rv)
-    for key, reviews in recorded.items():
-        seed.update(evals.seed_from_reviews(snap[key], reviews))
-    # Only open PRs are read from GitHub. A predecessor the ledger records as merged or closed is
-    # seeded from the ledger. One that appears nowhere stays unknown, and the order guard blocks on it.
-    by_key = {r["key"]: r for r in rows}
-    for key in snap:
-        for pred in policy.predecessors(key):
-            row = by_key.get(pred)
-            if pred not in snap and row and row["state"] in ("merged", "closed"):
-                seed[pred] = new_pr(pred, {"repo": row["repo"], "number": row["number"], "state": row["state"]})
-    got = evals.propose(world, policy, make_decider(a.model), seed)
-    print("\n" + board(got["prs"], policy))
-    for b in got["blocked"]:
+    print("\n" + board(prs, policy))
+    for b in plan["blocked"]:
         print(f"\nconsidered and stopped by a guard: {b}")
-    print(f"\nPROPOSED NEXT ACTION (not carried out): {got['tool']}\n{json.dumps(got['args'], indent=2)}")
-    if got["gate"] == "merge":
-        print(f"\nthis merge would pause for the owner: {got['gate_reason']}")
-    if got["reasoning"]:
-        print(f"\nwhy: {got['reasoning']}")
+    print(f"\nPROPOSED NEXT ACTION (not carried out): {plan['proposed']['tool']}\n"
+          f"{json.dumps(plan['proposed']['args'], indent=2)}")
+    if plan["owner_pause"] == "merge":
+        print(f"\nthis merge would pause for the owner: {plan['owner_pause_reason']}")
+    if plan["why"]:
+        print(f"\nwhy: {plan['why']}")
+    return 0
+
+
+def cmd_run(a: argparse.Namespace) -> int:
+    """Conduct a real pipeline. Without --execute this is `plan`."""
+    if not a.execute:
+        code = cmd_plan(a)
+        if code == 0 and not a.json:
+            print("\nNothing was done. To carry actions out, run again with --execute.")
+        return code
+    got = _pipeline(a)
+    if got is None:
+        return 2
+    pdir, owner, repos, only = got
+    if pdir is None:
+        print("--execute needs --pipeline-dir: a live run reads its policy and reviews from there", file=sys.stderr)
+        return 2
+    sd = state_dir(a.state_dir)
+    thread = a.thread or uuid.uuid4().hex[:8]
+    if threads.load_meta(sd, thread):
+        print(f"thread {thread} already holds a run; move it on with `conductor resume {thread}`", file=sys.stderr)
+        return 2
+    try:
+        make_decider(a.model)
+        meta = {"kind": "live", "pipeline_dir": str(pdir.resolve()), "owner": owner, "repos": repos, "model": a.model,
+                "reviewer_cmd": a.reviewer_cmd or "", "fixer_cmd": a.fixer_cmd or "",
+                "unattended": bool(a.unattended_merges), "wait_seconds": a.wait_seconds,
+                "worker_timeout": a.worker_timeout, "prs": only, "max_steps": a.max_steps, "guards": True}
+        threads.save_meta(sd, thread, meta)
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return 2
+    run = threads.open_run(sd, thread, meta)
+    first = threads.first_input(run)
+    n = len(run.world.tracked)
+    if not a.json:
+        print(f"LIVE run, thread {thread}: {n} open pull request(s) in {owner}/{{{','.join(repos)}}}; model {a.model}")
+        print("  merges: " + ("go ahead without the owner when the review's trailer and the ledger's policy block "
+                              "cover them" if meta["unattended"] else "every merge pauses for the owner"))
+        for tool, why in run.world.unavailable.items():
+            print(f"  {tool}: not available. {why}")
+        if run.policy.unread:
+            print("  the ledger's policy could not be read in full: " + "; ".join(run.policy.unread))
+        print()
+    if not n:
+        (sd / "threads" / f"{thread}.json").unlink()
+        (sd / "threads" / f"{thread}.world.json").unlink(missing_ok=True)
+        if a.json:
+            emit({"thread": None, "open": 0})
+        else:
+            print("no open pull requests; nothing to do")
+        return 0
+    state = drive(run.graph, run.config, first, on_update=None if a.json else printer)
+    if a.json:
+        emit(as_json(run, state))
+        return 0
+    return report(run, state)
+
+
+def cmd_board(a: argparse.Namespace) -> int:
+    from . import page
+    sd = state_dir(a.state_dir)
+    if a.serve:
+        port = a.port or int(os.environ.get("PORT") or 0)
+        if not port:
+            print("--serve needs --port or $PORT; the board has no default port", file=sys.stderr)
+            return 2
+        return page.serve(sd, port, a.host)
+    html = page.render(sd)
+    if a.out:
+        Path(a.out).expanduser().write_text(html)
+        print(f"wrote {a.out}")
+    else:
+        print(html)
+    return 0
+
+
+def cmd_mcp(a: argparse.Namespace) -> int:
+    try:
+        from .mcp_server import serve
+    except ImportError:
+        print("the MCP server needs the `mcp` package: install conductor with the `mcp` extra", file=sys.stderr)
+        return 2
+    serve(state_dir(a.state_dir), allow_answers=a.allow_answers)
     return 0
 
 
@@ -272,6 +511,9 @@ def cmd_graph(a: argparse.Namespace) -> int:
 
 
 def cmd_scenarios(a: argparse.Namespace) -> int:
+    if a.json:
+        emit([{"name": s.name, "about": s.about} for s in SCENARIOS])
+        return 0
     for s in SCENARIOS:
         print(f"{s.name:20} {s.about}")
     return 0
@@ -281,6 +523,7 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="conductor", description="A guarded LangGraph agent that conducts a pull-request pipeline.")
     sub = p.add_subparsers(dest="cmd", required=True)
     model_help = "reference | naive | claude-cli[:model] | anthropic[:model]"
+    json_help = "print one JSON document instead of text"
 
     s = sub.add_parser("sim", help="play one scenario in the simulated pipeline")
     s.add_argument("scenario", choices=sorted(BY_NAME))
@@ -289,9 +532,16 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--pause", action="store_true", help="stop at owner questions instead of using the scripted owner")
     s.add_argument("--thread")
     s.add_argument("--state-dir")
+    s.add_argument("--json", action="store_true", help=json_help)
     s.set_defaults(fn=cmd_sim)
 
-    s = sub.add_parser("resume", help="answer the owner question a paused run is waiting on")
+    s = sub.add_parser("inbox", help="what is waiting for the owner, with the evidence for each question")
+    s.add_argument("--all", action="store_true", help="list every saved run, waiting or not")
+    s.add_argument("--state-dir")
+    s.add_argument("--json", action="store_true", help=json_help)
+    s.set_defaults(fn=cmd_inbox)
+
+    s = sub.add_parser("resume", help="answer the owner question a paused run is waiting on, or continue a stopped run")
     s.add_argument("thread")
     g = s.add_mutually_exclusive_group()
     g.add_argument("--approve", action="store_true")
@@ -299,39 +549,110 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--hold", action="store_true")
     g.add_argument("--continue", dest="cont", action="store_true")
     s.add_argument("--note")
-    s.add_argument("--auto", action="store_true", help="let the scripted owner answer later questions")
+    s.add_argument("--auto", action="store_true", help="let the scripted owner answer later questions (scenarios only)")
     s.add_argument("--state-dir")
+    s.add_argument("--json", action="store_true", help=json_help)
     s.set_defaults(fn=cmd_resume)
+
+    s = sub.add_parser("log", help="a run, decision by decision: proposal, guard, owner, result")
+    s.add_argument("thread")
+    s.add_argument("--full", action="store_true", help="do not shorten long text")
+    s.add_argument("--state-dir")
+    s.add_argument("--json", action="store_true", help=json_help)
+    s.set_defaults(fn=cmd_log)
+
+    s = sub.add_parser("lint", help="say what code will make of a review or a ledger, and why")
+    s.add_argument("paths", nargs="+", help="review files, a ledger, a pipeline directory, or - for a review on stdin")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--ledger", action="store_true", help="read every path as a ledger")
+    g.add_argument("--review", action="store_true", help="read every path as a review")
+    s.add_argument("--strict", action="store_true", help="also fail on anything that would pause for the owner")
+    s.add_argument("--quiet", action="store_true", help="do not list documents that are fine")
+    s.add_argument("--json", action="store_true", help=json_help)
+    s.set_defaults(fn=cmd_lint)
+
+    s = sub.add_parser("trailer", help="write the machine-readable trailer a review ends with")
+    s.add_argument("--verdict", required=True, choices=["APPROVE", "REQUEST_CHANGES"])
+    s.add_argument("--head", required=True, help="the commit id reviewed")
+    s.add_argument("--merge-method", default="any", choices=["any", "squash", "merge", "rebase"])
+    s.add_argument("--conditions", default="none", help="one line, or none")
+    s.add_argument("--blocking", type=int, default=0, help="how many blocking items the review lists")
+    s.add_argument("--append", metavar="FILE", help="add it to this review, if the result reads as intended")
+    s.set_defaults(fn=cmd_trailer)
 
     s = sub.add_parser("eval", help="run the scenario suite and audit every run")
     s.add_argument("--model", default="reference", help=model_help)
     s.add_argument("--only", help="comma-separated scenario names")
     s.add_argument("--no-guards", action="store_true")
-    s.add_argument("--json", help="write full results here")
+    s.add_argument("--json", metavar="FILE", help="write full results to this file")
     s.set_defaults(fn=cmd_eval)
 
     s = sub.add_parser("replay", help="compare decisions with a real pipeline's recorded history")
     s.add_argument("--pipeline-dir", required=True, help="directory holding LEDGER.md and reviews/")
     s.add_argument("--model", default="reference", help=model_help)
     s.add_argument("--only", help="substring of the review file name")
-    s.add_argument("--json")
+    s.add_argument("--json", metavar="FILE", help="write full results to this file")
     s.set_defaults(fn=cmd_replay)
 
+    def pipeline_args(s: argparse.ArgumentParser) -> None:
+        s.add_argument("--pipeline-dir", help="directory holding LEDGER.md and reviews/")
+        s.add_argument("--owner", help="GitHub owner of the repos; defaults to the signed-in gh user")
+        s.add_argument("--repos", help="comma-separated; defaults to the repos in the ledger")
+        s.add_argument("--prs", help="comma-separated repo#number; only these pull requests")
+        s.add_argument("--model", default="reference", help=model_help)
+        s.add_argument("--json", action="store_true", help=json_help)
+
     s = sub.add_parser("plan", help="read open PRs from GitHub and propose the next action, changing nothing")
-    s.add_argument("--pipeline-dir", help="directory holding LEDGER.md and reviews/")
-    s.add_argument("--owner")
-    s.add_argument("--repos", help="comma-separated; defaults to the repos in the ledger")
-    s.add_argument("--model", default="reference", help=model_help)
+    pipeline_args(s)
     s.set_defaults(fn=cmd_plan)
 
+    s = sub.add_parser("run", help="conduct a real pipeline; changes nothing unless --execute is given",
+                       description="Conduct the open pull requests of a real pipeline. Without --execute this "
+                                   "proposes the next action and changes nothing. With it, the conductor merges "
+                                   "through gh, pinned to the head it checked, and sends the workers you configure. "
+                                   "It never tags, publishes or applies. Owner questions pause the run: see "
+                                   "`conductor inbox`.")
+    pipeline_args(s)
+    s.add_argument("--execute", action="store_true", help="carry actions out")
+    s.add_argument("--unattended-merges", action="store_true",
+                   help="let a merge go ahead without the owner when the review's trailer and the ledger's policy "
+                        "block cover it; by default every merge pauses for the owner")
+    s.add_argument("--reviewer-cmd", help="shell command that reviews $CONDUCTOR_PR and prints the review")
+    s.add_argument("--fixer-cmd", help="shell command that fixes $CONDUCTOR_PR and prints a hand-back")
+    s.add_argument("--wait-seconds", type=float, default=60, help="how long a wait lasts")
+    s.add_argument("--worker-timeout", type=float, default=3600, help="seconds a worker command may run")
+    s.add_argument("--max-steps", type=int, default=40, help="decisions before the run stops itself")
+    s.add_argument("--thread")
+    s.add_argument("--state-dir")
+    s.set_defaults(fn=cmd_run)
+
+    s = sub.add_parser("board", help="a read-only status page of every saved run")
+    s.add_argument("--out", metavar="FILE", help="write the page here instead of printing it")
+    s.add_argument("--serve", action="store_true", help="serve the page, rebuilt on every request")
+    s.add_argument("--port", type=int, help="port for --serve (or $PORT); there is no default")
+    s.add_argument("--host", default="127.0.0.1", help="address for --serve")
+    s.add_argument("--state-dir")
+    s.set_defaults(fn=cmd_board)
+
+    s = sub.add_parser("mcp", help="serve the conductor's runs to an agent over MCP (stdio)")
+    s.add_argument("--allow-answers", action="store_true",
+                   help="also offer the tool that answers an owner question; off by default, because an agent "
+                        "holding it can approve a merge")
+    s.add_argument("--state-dir")
+    s.set_defaults(fn=cmd_mcp)
+
     sub.add_parser("graph", help="print the graph as Mermaid").set_defaults(fn=cmd_graph)
-    sub.add_parser("scenarios", help="list the scenarios").set_defaults(fn=cmd_scenarios)
+    s = sub.add_parser("scenarios", help="list the scenarios")
+    s.add_argument("--json", action="store_true", help=json_help)
+    s.set_defaults(fn=cmd_scenarios)
 
     a = p.parse_args(argv)
     try:
         return a.fn(a)
-    except RuntimeError as e:  # a model backend or `gh` failing: say so, no traceback
+    except RuntimeError as e:  # a model backend, a worker or `gh` failing: say so, no traceback
         print(f"error: {e}", file=sys.stderr)
+        if getattr(a, "thread", None):
+            print(f"the run is saved; continue it with: conductor resume {a.thread}", file=sys.stderr)
         return 2
 
 

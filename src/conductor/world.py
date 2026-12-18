@@ -314,7 +314,8 @@ class GhWorld:
     """GitHub, read through the `gh` CLI. Observation only.
 
     Every method that would change something raises. It is meant for a graph
-    compiled with `plan_only=True`, which stops before those nodes.
+    compiled with `plan_only=True`, which stops before those nodes. The world
+    that acts is `live.LiveWorld`.
     """
 
     def __init__(self, owner: str, repos: list[str], runner: Any = None):
@@ -323,8 +324,15 @@ class GhWorld:
 
     @staticmethod
     def _gh(args: list[str]) -> str:
+        import os
         import subprocess
-        proc = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=60)
+        try:  # CONDUCTOR_GH names another binary to use as `gh`, which is how the tests stand in for GitHub
+            proc = subprocess.run([os.environ.get("CONDUCTOR_GH") or "gh", *args], capture_output=True,
+                                  text=True, timeout=120)
+        except FileNotFoundError as e:
+            raise RuntimeError("the `gh` command is not on PATH") from e
+        except subprocess.TimeoutExpired as e:
+            raise RuntimeError(f"gh {' '.join(args[:2])} did not answer within 120s") from e
         if proc.returncode != 0:
             raise RuntimeError(f"gh {' '.join(args[:3])} failed: {proc.stderr.strip()[:200]}")
         return proc.stdout

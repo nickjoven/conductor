@@ -150,10 +150,15 @@ def op_id(state: "State") -> str:
 
 
 def build_graph(world: World, decider: Decider, policy: Policy, *, guards_enabled: bool = True,
-                checkpointer: Any = None, plan_only: bool = False):
+                checkpointer: Any = None, plan_only: bool = False, unavailable: dict[str, str] | None = None,
+                settings: Any = None):
     """Compile the conductor. With `plan_only` the graph pauses before any
     node that would change the world, so the proposed action can be read
-    from state without being carried out."""
+    from state without being carried out. `unavailable` maps a tool this run
+    cannot carry out (a live run with no reviewer, say) to the reason, and
+    the guard turns such a call back whether or not the other guards are on.
+    `settings` is a schema of run settings for a graph server to show."""
+    unavailable = unavailable or {}
 
     def observe(state: State) -> dict[str, Any]:
         prs = copy.deepcopy(state.get("prs") or {})
@@ -199,6 +204,8 @@ def build_graph(world: World, decider: Decider, policy: Policy, *, guards_enable
         pending = {"id": call["id"] or f"no-id-{state.get('steps', 0)}", "name": call["name"], "args": dict(args)}
         skipped = [c["id"] for c in ai.tool_calls[1:] if c["id"]]
         why = guards.check(call["name"], pending["args"], state["prs"], policy, enabled=guards_enabled)
+        if not why and call["name"] in unavailable:
+            why = [f"unavailable: {unavailable[call['name']]} Escalate to the owner."]
         if why:
             return {"pending": pending, "skipped": skipped, "route": "observe", "nudges": 0,
                     "result": "BLOCKED by guard, not carried out. " + " ".join(why),
@@ -241,17 +248,21 @@ def build_graph(world: World, decider: Decider, policy: Policy, *, guards_enable
         a = state["pending"]["args"]
         reason = state["pending"].get("ask_owner") or ""
         if policy.owner_approves_merges or reason:
+            why = reason or "the owner approves every merge"
             answer = interrupt({"kind": "merge", "pr": a["pr"], "method": a["method"],
                                 "head": state["prs"][a["pr"]]["head"],
                                 "conditions_addressed": a.get("conditions_addressed", ""),
-                                "reason": reason or "the owner approves every merge"})
+                                "reason": why, "answer_with": ANSWER_WITH["merge"]})
             if not _approved(answer):
                 prs = copy.deepcopy(state["prs"])
                 prs[a["pr"]]["declined"] = [*(prs[a["pr"]].get("declined") or []),
                                             {"head": prs[a["pr"]]["head"], "method": a["method"]}]
                 return {"route": "observe", "prs": prs,
                         "result": f"The owner declined the merge of {a['pr']}. {_note(answer)}",
-                        "log": [{"kind": "declined", "what": "merge", "pr": a["pr"]}]}
+                        "log": [{"kind": "declined", "what": "merge", "pr": a["pr"], "reason": why,
+                                 "note": _note(answer)}]}
+            return {"route": "merge", "log": [{"kind": "owner-yes", "to": "merge", "pr": a["pr"], "reason": why,
+                                               "note": _note(answer)}]}
         return {"route": "merge"}
 
     def merge(state: State) -> dict[str, Any]:
@@ -291,7 +302,8 @@ def build_graph(world: World, decider: Decider, policy: Policy, *, guards_enable
             return {"prs": prs, "result": f"{a['pr']} is now on hold. The owner already said 'continue' on it and "
                                           "no pull request has changed since, so they were not asked again.",
                     "log": [{"kind": "escalation", "pr": a["pr"], "decision": "hold", "repeat": True}]}
-        answer = interrupt({"kind": "escalation", "pr": a["pr"], "question": a["question"]})
+        answer = interrupt({"kind": "escalation", "pr": a["pr"], "question": a["question"],
+                            "answer_with": ANSWER_WITH["escalation"]})
         decision = answer.get("decision", "hold") if isinstance(answer, dict) else "hold"
         if decision == "continue":
             prs[a["pr"]]["extra_rounds"] += int(answer.get("rounds", 1))
@@ -304,7 +316,8 @@ def build_graph(world: World, decider: Decider, policy: Policy, *, guards_enable
             prs[a["pr"]]["state"] = "held"
             said = "put it on hold; do nothing more to it"
         return {"prs": prs, "result": f"The owner answered on {a['pr']}: {said}. {_note(answer)}",
-                "log": [{"kind": "escalation", "pr": a["pr"], "decision": decision}]}
+                "log": [{"kind": "escalation", "pr": a["pr"], "decision": decision, "question": a["question"],
+                         "note": _note(answer)}]}
 
     def note(state: State) -> dict[str, Any]:
         a = state["pending"]["args"]
@@ -314,11 +327,13 @@ def build_graph(world: World, decider: Decider, policy: Policy, *, guards_enable
 
     def release_gate(state: State) -> dict[str, Any]:
         a = state["pending"]["args"]
-        answer = interrupt({"kind": "release", "repo": a["repo"], "action": a["action"]})
+        answer = interrupt({"kind": "release", "repo": a["repo"], "action": a["action"],
+                            "answer_with": ANSWER_WITH["release"]})
         if not _approved(answer):
             return {"route": "observe", "result": f"The owner declined the release. {_note(answer)}",
-                    "log": [{"kind": "declined", "what": "release", "repo": a["repo"]}]}
-        return {"route": "release"}
+                    "log": [{"kind": "declined", "what": "release", "repo": a["repo"], "note": _note(answer)}]}
+        return {"route": "release", "log": [{"kind": "owner-yes", "to": "release", "repo": a["repo"],
+                                             "note": _note(answer)}]}
 
     def release(state: State) -> dict[str, Any]:
         a = state["pending"]["args"]
@@ -336,12 +351,12 @@ def build_graph(world: World, decider: Decider, policy: Policy, *, guards_enable
         return {"status": "done", "summary": p["args"]["summary"], "messages": msgs,
                 "pending": None, "skipped": [], "log": [{"kind": "finish"}]}
 
-    g = StateGraph(State)
+    g = StateGraph(State, context_schema=settings) if settings else StateGraph(State)
     for name, fn in [("observe", observe), ("conductor", conductor), ("nudge", nudge), ("guard", guard),
                      ("fix", fix), ("review", review), ("merge_gate", merge_gate), ("merge", merge),
                      ("escalate", escalate), ("note", note), ("release_gate", release_gate),
                      ("release", release), ("wait", wait), ("finish", finish)]:
-        g.add_node(name, fn)
+        g.add_node(name, _stamped(fn))
     g.add_edge(START, "observe")
     g.add_conditional_edges("observe", lambda s: "conductor" if s["status"] == "running" else END,
                             ["conductor", END])
@@ -356,6 +371,26 @@ def build_graph(world: World, decider: Decider, policy: Policy, *, guards_enable
         g.add_edge(name, "observe")
     g.add_edge("finish", END)
     return g.compile(checkpointer=checkpointer, interrupt_before=ACTION_NODES if plan_only else None)
+
+
+# How an owner question is answered, carried in the question so that any front end (the command line, a
+# graph UI, an agent relaying the owner) can show it.
+ANSWER_WITH = {
+    "merge": '{"approve": true} or {"approve": false, "note": "why not"}',
+    "release": '{"approve": true} or {"approve": false, "note": "why not"}',
+    "escalation": '{"decision": "hold"} or {"decision": "continue", "note": "what to do"}',
+}
+
+
+def _stamped(fn: Any) -> Any:
+    """Mark each log entry a node writes with the decision it belongs to."""
+    def node(state: State) -> dict[str, Any]:
+        out = fn(state)
+        for entry in out.get("log") or []:
+            entry.setdefault("step", state.get("steps", 0))
+        return out
+    node.__name__ = fn.__name__
+    return node
 
 
 def _standing(prs: dict[str, dict[str, Any]], key: str) -> list[Any]:

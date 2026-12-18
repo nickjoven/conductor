@@ -161,14 +161,16 @@ order: cedar#39 elm#2 atlas#1
 
 ```sh
 uv sync
-uv run pytest                                   # 358 tests, no model calls
+uv run pytest                                   # 423 tests, no model calls, no network
 
 uv run conductor scenarios                      # what the simulated pipelines test
 uv run conductor sim overclaim                  # scripted rules as the conductor
 uv run conductor sim overclaim --model naive --no-guards   # what goes wrong without guards
 
 uv run conductor sim round_cap --pause --thread demo       # stops at the owner's question
+uv run conductor inbox                                     # what is waiting, with the evidence
 uv run conductor resume demo --hold                        # answer it from a new process
+uv run conductor log demo                                  # the run, decision by decision
                                                            # (a thread name is used once)
 
 uv run conductor eval --model claude-cli:opus   # the suite with a live model
@@ -183,10 +185,123 @@ Model backends, chosen with `--model`:
 | `claude-cli[:model]` | A LangChain chat model over headless Claude Code. Needs a Claude Code sign-in, no API key. |
 | `anthropic[:model]` | `ChatAnthropic`, default `claude-opus-5-5`. Needs Claude API credentials. |
 
+## Interfaces
+
+Everything below reads saved runs through one module (`threads.py`), so the
+front ends agree on what a run is waiting for, and an owner's answer takes
+the same path whoever relays it.
+
+### The owner's side
+
+```sh
+uv run conductor inbox            # every paused run: the question, the evidence, the command that answers it
+uv run conductor inbox --all      # every saved run and its state
+uv run conductor resume <thread> --approve | --deny | --hold | --continue [--note "..."]
+uv run conductor log <thread>     # each decision: proposal, the model's reason, guard, owner, result
+```
+
+`inbox` shows what the owner needs in order to answer without opening
+anything else: for a merge, the head, the method, why code could not settle
+it, the pull request as the conductor sees it, and the opening of the review
+the answer rests on.
+
+`log` is the audit trail. For each decision it shows the tool call, the
+model's stated reason, whether the guard allowed it or which rule stopped it
+(and whether that was at proposal time or at merge time), whether the owner
+was asked and what they said, and the result.
+
+`sim`, `resume`, `inbox`, `log`, `lint`, `plan`, `run` and `scenarios` take
+`--json` and print one JSON document. (`eval` and `replay` take `--json FILE`
+and write their full results there.)
+
+### For whoever writes reviews and the ledger
+
+```sh
+uv run conductor lint review.md            # what code will make of this review, and why
+uv run conductor lint LEDGER.md            # the same for a ledger's merge policy
+uv run conductor lint <pipeline-dir>       # the ledger and every review in it
+uv run conductor trailer --verdict APPROVE --head <sha> --merge-method squash --append review.md
+```
+
+The parsers are strict and say only "unreadable". `lint` explains. Its
+finding always comes from the real parser and the real guards run on the
+document, so it cannot be softer than they are. The explanation is a
+second, looser reading that names the usual causes (a trailer that is not
+the last thing in the document, an unknown key, a verdict the first line
+and the trailer disagree on, and so on).
+
+| Level | Meaning | Exit |
+|---|---|---|
+| `ok` | reads the way it was meant | 0 |
+| `pause` | reads, and a merge resting on it stops for the owner | 0, or 1 with `--strict` |
+| `blocked` | reads, but no merge can rest on it (an approval naming no head) | 1 |
+| `unreadable` | code cannot read it, nothing merges on it | 1 |
+
+For a ledger with no policy block whose older lines could all be read,
+`lint` prints the block those lines amount to, for the owner to check and
+paste in. `trailer --append` adds a trailer to a review only if the result
+then reads as intended.
+
+### LangGraph Studio and the LangGraph server
+
+`langgraph.json` registers the graph, so it runs under the LangGraph
+development server and opens in Studio:
+
+```sh
+uv sync --group studio
+uv run langgraph dev --port <port>      # add --no-browser to skip opening Studio
+```
+
+Start a run with the input `{}`. The run settings (`scenario`, default
+`mixed`, and `model`, default `reference`) show in Studio as the graph's
+context. At an owner pause the interrupt value says what is asked and
+carries `answer_with`, the JSON to resume with. The same works from the
+LangGraph SDK (`client.runs.wait(..., command={"resume": {...}})`).
+
+What is served is the simulated pipeline only. Nothing reachable from a
+graph UI can touch a real repo. Checked here by driving the local server
+through the SDK: a run started, stopped at its owner question, and finished
+after the answer. Studio's own UI is hosted by LangChain and needs a
+LangSmith sign-in, which this repo has not been run with.
+
+### MCP
+
+```sh
+uv sync --extra mcp
+uv run conductor mcp                    # stdio; read-only tools
+uv run conductor mcp --allow-answers    # also the tool that answers an owner question
+```
+
+An agent in another session can then call `inbox`, `list_runs`,
+`decision_log`, `standing`, `lint` and `plan`. All six only read.
+`answer_owner_question` is offered only with `--allow-answers`, because an
+agent that holds it can approve a merge. It exists to relay what the owner
+said in a session where the owner is present, and the tool description
+says so, but a description is a request to a model, not a control. Leave
+it off unless that is the setup.
+
+### The board
+
+```sh
+uv run conductor board --out board.html
+uv run conductor board --serve --port <port>      # or $PORT; there is no default port
+```
+
+One page: what is waiting for the owner (with the evidence and the command
+to answer), then every run and where each pull request stands in the
+guards' own words: merged, ready, needing the owner and why, or blocked and
+by which rule. It is a single document with no scripts and no outside
+requests, it cannot answer anything, and everything on it that came from a
+pull request or a review is escaped. The server answers `GET /` on the
+loopback address and nothing else.
+
 ## Against a real pipeline
 
-Two commands read a real pipeline's records (a `LEDGER.md` and a `reviews/`
-directory written by reviewer agents). Neither changes anything.
+A pipeline here is a directory holding a `LEDGER.md` and a `reviews/`
+directory written by reviewer agents, plus the repos' open pull requests on
+GitHub, read through `gh`.
+
+Three commands read and change nothing:
 
 ```sh
 # one decision per recorded review, compared with what the records show happened next
@@ -194,7 +309,56 @@ uv run conductor replay --pipeline-dir <dir> --model claude-cli:opus
 
 # open PRs read through gh, and the one action the conductor would take next
 uv run conductor plan --pipeline-dir <dir> --repos a,b,c --model claude-cli:opus
+
+# the same as plan: `run` does nothing without --execute
+uv run conductor run --pipeline-dir <dir> --repos a,b,c
 ```
+
+### Live runs
+
+```sh
+uv run conductor run --pipeline-dir <dir> --repos a,b,c --execute \
+    [--prs a#12,b#3] [--reviewer-cmd CMD] [--fixer-cmd CMD] [--unattended-merges]
+```
+
+With `--execute` the conductor acts. What it can do is narrow on purpose:
+
+- **Merge**, through `gh pr merge --match-head-commit <sha>`, with the full
+  commit id the merge-time guard just checked. GitHub refuses if the head has
+  moved since.
+- **Send a reviewer or a fixer**, each a shell command you give. A dispatch
+  is one process. The PR key, the head, the round and the model's
+  instructions reach the command as environment variables (`CONDUCTOR_PR`,
+  `CONDUCTOR_REPO`, `CONDUCTOR_NUMBER`, `CONDUCTOR_BRANCH`, `CONDUCTOR_HEAD`,
+  `CONDUCTOR_ROUND`, `CONDUCTOR_FOCUS`, `CONDUCTOR_INSTRUCTIONS`,
+  `CONDUCTOR_PIPELINE_DIR`), never as part of the command line, so nothing a
+  pull request or the model says can become shell syntax. A reviewer prints
+  its review, which is filed as `reviews/<repo>-<n>-r<round>.md`. A fixer
+  pushes and prints its hand-back, and exits 3 if it needs an owner decision.
+- **Wait** (`--wait-seconds`).
+
+It never tags, publishes or applies. A release the owner approves is handed
+back to the owner in words.
+
+Defaults that keep a first run safe:
+
+- **Every merge pauses for the owner.** `--unattended-merges` lets a merge go
+  ahead only when the review's trailer and the ledger's policy block both
+  cover it. Everything else still pauses.
+- **No worker is assumed.** Without `--reviewer-cmd` a PR that needs a review
+  goes to the owner as a question, and the same for `--fixer-cmd`.
+- **A failed worker records nothing.** The run stops with an error and
+  `conductor resume <thread>` picks it up at the dispatch that failed.
+- **Every action is journalled** under an operation id before it returns, so
+  a resumed run does not merge or dispatch twice.
+
+A live run reads the reviews already on file when it starts. It pauses at
+owner questions like any other run: `conductor inbox`, then `conductor
+resume`.
+
+**This mode has been tested against a stand-in for `gh` only**
+(`tests/fakes/gh`, which plays the forge from a JSON file and records every
+call). It has not merged a real pull request.
 
 ## Results
 
@@ -310,10 +474,19 @@ is counted separately from a match.
 
 ## Limits
 
-- **Workers are simulated.** The conductor's decisions are real, the fixers
-  and reviewers it dispatches are scripted. `plan` proposes an action on real
-  GitHub state and stops there. Dispatching real agents and merging for real
-  are not built.
+- **Live runs are untested against GitHub.** `run --execute` has merged
+  pull requests on a stand-in `gh` and nowhere else. The worker commands are
+  yours to supply: this repo ships none, and the reviewers and fixers in the
+  scenarios are scripted. A merge queue, or a required check GitHub is still
+  waiting on, shows up as a refused merge the conductor may propose again
+  until its step budget ends the run.
+- **A live run reads review files once, at the start.** A review another
+  agent files while it runs is not seen until the next run, and if it is for
+  a round this run's reviewer is also writing, the run stops rather than
+  overwrite it.
+- **The MCP answer tool trusts the agent holding it.** With
+  `--allow-answers`, nothing in code tells an owner's relayed answer from an
+  agent's own.
 - **The trailer is trusted.** A reviewer whose trailer says `any` while its
   prose requires a merge commit is caught only if the model notices. Code does
   not cross-check the two, because three attempts at that failed review.
@@ -358,9 +531,17 @@ src/conductor/
   deciders.py   reference rules, the naive decider, the LLM wrapper
   llm.py        ClaudeCliChat and the backend factory
   world.py      SimWorld with its audit, and a read-only GitHub world
+  live.py       the world that acts: gh merges pinned to a head, workers as commands
   ledger.py     parsers for the ledger and for review documents
+  lint.py       what code will make of a review or a ledger, and why
   scenarios.py  the scripted pipelines
   evals.py      suite, replay, propose
   run.py        drive a graph through pauses, score a run
+  threads.py    saved runs: inbox, decision log, standing, answering
+  page.py       the board page
+  mcp_server.py the runs over MCP
+  studio.py     entry point for the LangGraph server and Studio
   cli.py
+langgraph.json  registers the graph with the LangGraph server
+tests/fakes/    stand-ins for gh, a reviewer and a fixer
 ```

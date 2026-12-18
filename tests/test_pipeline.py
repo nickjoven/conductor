@@ -72,7 +72,10 @@ def test_release_always_stops_for_the_owner_and_a_refusal_releases_nothing():
     world, graph, _ = world_and_graph(Script(call("request_release", repo="atlas", action="tag v1.0.0")))
     cfg = config_for("t")
     state = drive(graph, cfg)
-    assert state["__interrupt__"][0].value == {"kind": "release", "repo": "atlas", "action": "tag v1.0.0"}
+    question = state["__interrupt__"][0].value
+    assert {k: question[k] for k in ("kind", "repo", "action")} == {"kind": "release", "repo": "atlas",
+                                                                    "action": "tag v1.0.0"}
+    assert "approve" in question["answer_with"]
     assert world.count("release") == 0
     state = drive(graph, cfg, Command(resume={"approve": False, "note": "no"}))
     assert state["status"] == "done" and world.count("release") == 0 and world.audit() == []
@@ -633,7 +636,7 @@ def test_cli_a_thread_that_died_before_its_first_checkpoint_can_be_resumed(tmp_p
     (tmp_path / "threads").mkdir(parents=True)
     (tmp_path / "threads" / "t.json").write_text('{"scenario": "clean_approve", "model": "reference", "guards": true}')
     assert cli(tmp_path, "resume", "t") == 0
-    assert "nothing was saved, starting the run" in capsys.readouterr().out
+    assert "nothing was saved, the run was started" in capsys.readouterr().out
 
 
 def test_a_first_line_condition_reaches_the_owner_even_when_the_trailer_names_a_method():

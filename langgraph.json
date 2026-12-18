@@ -1,0 +1,6 @@
+{
+  "dependencies": ["."],
+  "graphs": {
+    "conductor": "conductor.studio:make_graph"
+  }
+}

@@ -14,7 +14,7 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from langchain_core.messages import AIMessage, AnyMessage
+from langchain_core.messages import AIMessage, AnyMessage, ToolMessage
 
 from .models import (TERMINAL, Policy, cap_for, latest_review, reviewed_head, rounds_used, same_sha,
                      was_declined)
@@ -107,6 +107,13 @@ def _ordered(prs: dict[str, dict], policy: Policy) -> list[str]:
 class ReferenceDecider:
     def decide(self, messages: list[AnyMessage], prs: dict[str, dict], policy: Policy) -> AIMessage:
         name, args = reference_action(prs, policy)
+        last = messages[-1] if messages else None
+        if (isinstance(last, ToolMessage) and last.name == name and args.get("pr")
+                and str(last.content).startswith("BLOCKED by guard, not carried out. unavailable:")):
+            # This run cannot do what the rules want next (it has no such worker). Only the owner can move it.
+            what = "reviewer" if name == "dispatch_reviewer" else "fixer" if name == "dispatch_fixer" else name
+            return call("escalate_to_owner", pr=args["pr"],
+                        question=f"This needs a {what} and this run has none. Hold it?")
         return call(name, **args)
 
 

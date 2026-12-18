@@ -13,6 +13,11 @@ dependencies = [
 [project.scripts]
 conductor = "conductor.cli:main"
 
+[project.optional-dependencies]
+mcp = [
+    "mcp>=2.3.0",
+]
+
 [build-system]
 requires = ["uv_build>=0.12.5,<0.13.0"]
 build-backend = "uv_build"
@@ -20,4 +25,7 @@ build-backend = "uv_build"
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
+]
+studio = [
+    "langgraph-cli[inmem]>=0.5.2",
 ]

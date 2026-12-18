@@ -1,0 +1,36 @@
+#!/usr/bin/env python3
+"""A stand-in reviewer command. Reads the PR from the fake gh state and prints
+a review of $CONDUCTOR_HEAD in the conductor's format, with a trailer. It
+approves unless the PR lists `defects`. $FAKE_REVIEWER_FAIL makes it exit 1."""
+import json
+import os
+import sys
+
+if os.environ.get("FAKE_REVIEWER_FAIL") and os.path.exists(os.environ["FAKE_REVIEWER_FAIL"]):
+    print("reviewer could not start", file=sys.stderr)
+    sys.exit(1)
+state = json.load(open(os.environ["FAKE_GH_STATE"]))
+pr = state["prs"][f"{os.environ['CONDUCTOR_REPO']}#{os.environ['CONDUCTOR_NUMBER']}"]
+head = os.environ["CONDUCTOR_HEAD"]
+defects = pr.get("defects", [])
+verdict = "REQUEST_CHANGES" if defects else "APPROVE"
+blocking = "\n".join(f"{i}. {d}" for i, d in enumerate(defects, 1)) or "None."
+print(f"""**Agent review (round {os.environ['CONDUCTOR_ROUND']}): {verdict}**
+
+Head reviewed: `{head}`. Independent reviewer; I did not write or fix this code.
+
+## BLOCKING
+
+{blocking}
+
+## OWNER DECISIONS
+
+None.
+
+<!-- conductor
+verdict: {verdict}
+head: {head}
+merge-method: {pr.get('review_method', 'any')}
+conditions: none
+blocking: {len(defects)}
+-->""")

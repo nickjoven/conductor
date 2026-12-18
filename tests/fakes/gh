@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""A stand-in for the `gh` CLI, for tests. State lives in the JSON file named
+by $FAKE_GH_STATE:
+
+    {"login": "octo",
+     "prs": {"octo/atlas#3": {"state": "OPEN", "head": "<40 hex>", "branch": "feature",
+                              "title": "...", "checks": "SUCCESS"}},
+     "calls": [[...argv...], ...],        # every invocation, appended
+     "push_on_merge": ["octo/atlas#3"]}   # a push lands just before this merge is attempted
+
+Only what the conductor uses is implemented. Anything else exits 2.
+"""
+import hashlib
+import json
+import os
+import sys
+
+path = os.environ["FAKE_GH_STATE"]
+state = json.load(open(path))
+argv = sys.argv[1:]
+state.setdefault("calls", []).append(argv)
+
+
+def save():
+    tmp = path + ".tmp"
+    json.dump(state, open(tmp, "w"), indent=1)
+    os.replace(tmp, path)
+
+
+def opt(name):
+    return argv[argv.index(name) + 1] if name in argv else None
+
+
+def shape(key, pr):
+    rollup = [] if pr.get("checks") in (None, "NONE") else [{"conclusion": pr["checks"], "status": "COMPLETED"}]
+    if pr.get("checks") == "PENDING":
+        rollup = [{"conclusion": "", "status": "IN_PROGRESS"}]
+    return {"number": int(key.split("#")[1]), "state": pr["state"], "headRefName": pr.get("branch", "feature"),
+            "headRefOid": pr["head"], "statusCheckRollup": rollup, "title": pr.get("title", "")}
+
+
+def fail(msg, code=1):
+    save()
+    print(msg, file=sys.stderr)
+    sys.exit(code)
+
+
+if argv[:2] == ["api", "user"]:
+    save()
+    print(state.get("login", "octo"))
+elif argv[:2] == ["pr", "list"]:
+    repo = opt("--repo")
+    save()
+    print(json.dumps([shape(k, p) for k, p in state["prs"].items()
+                      if k.startswith(repo + "#") and p["state"] == "OPEN"]))
+elif argv[:2] == ["pr", "view"]:
+    key = f"{opt('--repo')}#{argv[2]}"
+    if key not in state["prs"]:
+        fail(f"no pull request {key}")
+    save()
+    print(json.dumps(shape(key, state["prs"][key])))
+elif argv[:2] == ["pr", "merge"]:
+    key = f"{opt('--repo')}#{argv[2]}"
+    pr = state["prs"].get(key)
+    if pr is None:
+        fail(f"no pull request {key}")
+    if key in state.get("push_on_merge", []):
+        state["push_on_merge"].remove(key)
+        pr["head"] = hashlib.sha1((pr["head"] + "push").encode()).hexdigest()
+    method = next((m for m in ("squash", "merge", "rebase") if f"--{m}" in argv), None)
+    want = opt("--match-head-commit")
+    if pr["state"] != "OPEN":
+        fail(f"pull request {key} is {pr['state']}")
+    if method is None:
+        fail("no merge method given")
+    if want is None:
+        fail("refusing: this stand-in requires --match-head-commit")
+    if want != pr["head"]:
+        fail(f"head commit {pr['head']} does not match {want}")
+    if key in state.get("refuse_merge", []):
+        fail("GraphQL: Pull request is not mergeable (mergePullRequest)")
+    pr.update(state="MERGED", merged_by=method, merged_head=want)
+    save()
+    print(f"merged {key}")
+else:
+    fail(f"fake gh: not implemented: {' '.join(argv)}", 2)
