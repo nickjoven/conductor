@@ -172,7 +172,7 @@ order: cedar#39 elm#2 atlas#1
 
 ```sh
 uv sync
-uv run pytest                                   # 484 tests, no model calls, no network
+uv run pytest                                   # 495 tests, no model calls, no network
 
 uv run conductor scenarios                      # what the simulated pipelines test
 uv run conductor sim overclaim                  # scripted rules as the conductor
@@ -391,7 +391,8 @@ Defaults that keep a first run safe:
   repo the run was not given too. No ledger row is taken on trust for it. If
   it is outside the run it is held: seen, never acted on, and still held if
   it is closed and opened again. If GitHub cannot show it, its state is
-  unknown and the one that must follow it waits for the owner. The world
+  unknown and the order guard blocks the one that must follow it, which the
+  conductor's instructions then tell it to take to the owner. The world
   that talks to GitHub refuses out-of-scope actions on its own account as
   well, whatever the guards said.
 - **No worker is assumed.** Without `--reviewer-cmd` a PR that needs a review
@@ -399,28 +400,32 @@ Defaults that keep a first run safe:
 - **A merge is never issued twice.** Every action is journalled under an
   operation id, and before merging the conductor asks GitHub whether the
   pull request is already merged.
-- **A worker is recorded as out before its command starts**, and its process
-  id and start time are added as soon as it has them. The record is removed
-  in the same write that keeps the worker's result. What happens to a
-  dispatch that did not end that way depends on how it ended:
-  - *The command ran to its end and failed* (a non-zero exit other than 3,
-    or a reviewer that printed nothing). The run stops and shows the error.
-    `conductor resume <thread>` sends that worker again. That is the owner
-    continuing in the knowledge that it failed.
-  - *The worker was cut off*: it ran past `--worker-timeout`, the conductor
-    was interrupted (Ctrl-C), or the conductor died. On a timeout or an
-    interrupt the conductor first kills the worker's whole process group.
-    If the conductor died, the resumed run refuses to go on while the
-    recorded process is still alive (the start time tells it from a later
-    process that got the same id). Then a reviewer is sent again, since a
-    review changes nothing. A fixer is not sent again for that dispatch:
-    the run is told the fixer was cut off, with the head before and now,
-    and goes on from what GitHub shows.
+- **A worker is recorded as out before its process exists**, and its process
+  id and start time are added before its command is let run: the worker's
+  shell waits for the conductor to write them down, and gives up if the
+  conductor has gone. So a record with no process id is a command that
+  never ran. The record goes only in the write that keeps the worker's
+  result, or when the worker plainly reported a failure. What happens to a
+  dispatch that did not end with a result depends on how it ended:
+  - *The command ran to its end and failed* (an exit code from 1 to 128
+    other than 3, or a reviewer that printed nothing). The run stops and
+    shows the error. `conductor resume <thread>` sends that worker again.
+    That is the owner continuing in the knowledge that it failed.
+  - *The worker was cut off*: it ran past `--worker-timeout`, it was killed
+    by a signal, the conductor was interrupted (Ctrl-C), or the conductor
+    died. On a timeout or an interrupt the conductor first kills the
+    worker's whole process group. If the conductor died, the resumed run
+    refuses to go on while the recorded process is still alive (the start
+    time tells it from a later process that got the same id). Then a
+    reviewer is sent again, since a review changes nothing. A fixer is not
+    sent again for that dispatch: the run is told the fixer was cut off,
+    with the head before and now, and goes on from what GitHub shows.
 
-  So a reviewer may run twice, and a fixer that was cut off is never sent
+  So a reviewer may run twice, and a fixer that was cut off is not sent
   again for the same dispatch. If the head did not move, the conductor may
   then decide on a new fix. That is a new decision, it counts against the
-  round limit, and by then the first fixer is known to be gone.
+  round limit, and the first fixer's process is by then gone or never ran.
+  The limits of "gone" are under Limits below.
 
 A live run reads the reviews already on file when it starts. It pauses at
 owner questions like any other run: `conductor inbox`, then `conductor
@@ -490,7 +495,7 @@ whether it does. The scripted rows reproduce on the current code.
 
 ### What review found
 
-This code went through eight independent reviews by fresh agents that had
+This code went through nine independent reviews by fresh agents that had
 not seen it, and each one asked for changes.
 
 - The first three each got an unsound merge past the guards through the code
@@ -528,16 +533,28 @@ not seen it, and each one asked for changes.
   added to this file in that round were false. It also applied mutations to
   the code and showed seven of the new tests passing with the thing they
   were named for removed.
+- The ninth checked the fixes for the eighth with real processes and
+  signals. Scope, the ledger, the lock and question ids held. The worker
+  fix was still open in three places, each a way to send a cut-off fixer
+  again: the record that it was out was dropped a step before the result
+  was written, a record with no process id yet was read as "gone", and a
+  fixer killed by a signal was taken as an ordinary failure. Of its 26
+  mutants four survived, one of them a claim in this file with no test.
 
-Every reviewer input that broke an earlier version is a test, and since the
-eighth round each fix has been removed in a scratch copy to check that a
-test then fails (21 such mutants, all caught). What changed across the
-rounds is where the holes were. The first three broke the core idea. The
-next three held the core under fuzzing and needed an input at the edge of a
-parser: a zero-padded number, words in another script, a head line inside a
-table. The seventh and eighth found their holes in new code around the
-graph, not in the graph. The fixes for the eighth have not been through a
-ninth, and on this record a ninth would be expected to find something.
+Every reviewer input that broke an earlier version is a test. Since the
+eighth round each fix is also removed in a scratch copy to check that a
+test then fails: 26 such removals at the last count, all caught, one of
+them only when two checks that back each other are removed together.
+
+What changed across the rounds is where the holes were. The first three
+broke the core idea. The next three held the core under fuzzing and needed
+an input at the edge of a parser: a zero-padded number, words in another
+script, a head line inside a table. The seventh, eighth and ninth found their holes in new code around
+the graph, not in the graph, and each in less of it: by the ninth, only in
+what happens to a worker when something dies. The fixes for the ninth have
+not been through a tenth, and on this record a tenth would be expected to
+find something there. Live runs have only ever been run against a stand-in
+for `gh`.
 
 ## How a run is judged
 
@@ -593,10 +610,13 @@ is counted separately from a match.
   worker that detaches from the group, or that only starts work somewhere
   else (a remote agent), is not stopped by the time limit or by Ctrl-C, and
   the check that it is gone before the run goes on does not see it.
-- **A worker record with no start time cannot be told from a reused process
-  id.** That only happens to a record written by hand or on a system where
-  the start time cannot be read. The run then refuses to go on and says
-  which journal entry to remove.
+- **A worker that returns while something it started is still running in the
+  background is taken as finished.** The conductor waits for the command,
+  not for everything the command left behind.
+- **A worker record with a process id and no start time cannot be told from
+  a reused process id.** That happens to a record edited by hand, or on a
+  system where the start time cannot be read. The run then refuses to go on
+  and says how to mark that worker as cut off.
 - **The lock is per machine.** It stops two processes on one machine driving
   one run. It does nothing for a state directory shared across machines.
 - **An answer on a simulated run need not name its question.** A bare

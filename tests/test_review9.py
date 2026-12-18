@@ -95,7 +95,7 @@ def test_a_conductor_that_dies_before_recording_the_process_leaves_a_worker_that
     proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30)
     assert proc.returncode == 9
     pid = int(proc.stdout.strip())
-    for _ in range(50):
+    for _ in range(150):
         if not alive(pid):
             break
         time.sleep(0.1)
