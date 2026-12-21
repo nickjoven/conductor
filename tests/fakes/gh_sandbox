@@ -35,6 +35,8 @@ def fields():
 def mine():
     if argv[:2] in (["repo", "create"], ["repo", "view"], ["repo", "delete"], ["pr", "create"]):
         return True
+    if argv[:2] == ["pr", "view"] and opt("--jq") == ".state":  # the script asking; the conductor reads JSON
+        return True
     return argv[:1] == ["api"] and any(a.startswith("repos/") for a in argv)
 
 
@@ -81,6 +83,9 @@ if argv[:2] == ["repo", "delete"]:
     for key in [k for k in state["prs"] if k.startswith(argv[2] + "#")]:
         del state["prs"][key]
     done()
+if argv[:2] == ["pr", "view"]:
+    pr = state["prs"].get(f"{opt('--repo')}#{argv[2]}")
+    done(pr["state"]) if pr else done("no such pull request", 1)
 if argv[:2] == ["pr", "create"]:
     full, branch = opt("--repo"), opt("--head")
     repo = repos.get(full)

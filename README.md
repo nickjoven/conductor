@@ -172,7 +172,7 @@ order: cedar#39 elm#2 atlas#1
 
 ```sh
 uv sync --extra mcp
-uv run pytest                                   # 537 tests, no model calls, no network (6 skip without the mcp extra)
+uv run pytest                                   # 544 tests, no model calls, no network (6 skip without the mcp extra)
 
 uv run conductor scenarios                      # what the simulated pipelines test
 uv run conductor sim overclaim                  # scripted rules as the conductor
@@ -452,9 +452,10 @@ A live run reads the reviews already on file when it starts. It pauses at
 owner questions like any other run: `conductor inbox`, then `conductor
 resume`.
 
-**This mode has been tested against a stand-in for `gh` only**
+**This mode's tests run against a stand-in for `gh`**
 (`tests/fakes/gh`, which plays the forge from a JSON file and records every
-call). It has not merged a real pull request.
+call). Against GitHub it has run once, on the sandbox described next, as
+far as the pause before the merge. It has not merged a real pull request.
 
 ### A first run, on a throwaway repository
 
@@ -463,6 +464,7 @@ for the purpose, so the first real merge is of one line in a repository that
 holds nothing else.
 
 ```sh
+scripts/first-run              # where things stand and the exact next command; reads only
 scripts/first-run setup        # creates the private repo and one pull request, after you type its name
 scripts/first-run plan         # reads only
 scripts/first-run go           # --execute: sends the reviewer, stops at the merge question
@@ -472,13 +474,28 @@ scripts/first-run log
 scripts/first-run teardown     # deletes the repo and the local records, after you type its name
 ```
 
-`setup` is the only step that creates anything, and `approve` and `teardown`
-are the only others that change GitHub. The repository carries a marker in
-its description. Every step that acts first checks that the repository on
-record is private and carries the marker, so the script cannot be pointed at
-a repository it did not make. It never passes `--unattended-merges`. The
-commit it writes is signed with git's `user.email`, and it stops unless that
-is a GitHub noreply address.
+Run with no step, it says what exists, how the run stands, and the next
+command to type with the question's id filled in. Every step that moves the
+run ends with the same lines. `go` starts the run, or carries on one that
+stopped part-way, and leaves an open question alone. A "hold or continue?"
+question is answered with `hold ID` or `continue ID`.
+
+The script keeps the run's state in its own directory, so the conductor's
+own hints (`conductor resume first-run ...`) would look in the default
+place and find nothing. Whatever the conductor prints is shown with those
+hints turned into the script's commands.
+
+`setup` is the only step that creates anything. On GitHub that is a private
+repository holding a README, a branch `first-run` with one commit adding
+`note.txt`, and one pull request. On this machine it is a records directory
+(`~/.local/state/conductor-first-run` unless `CONDUCTOR_FIRST_RUN_DIR` says
+otherwise) with a ledger, the reviews the run files, and the saved run.
+`approve` and `teardown` are the only other steps that change GitHub. The
+repository carries a marker in its description. Every step that acts first
+checks that the repository on record is private and carries the marker, so
+the script cannot be pointed at a repository it did not make. It never
+passes `--unattended-merges`. The commit it writes is signed with git's
+`user.email`, and it stops unless that is a GitHub noreply address.
 
 The reviewer it sends by default is a stand-in that reads nothing and
 approves, and answers only for the sandbox pull request. That makes the run
@@ -487,10 +504,12 @@ the pinned merge. `REVIEWER_CMD`, `FIXER_CMD` and `MODEL=claude-cli:opus`
 put real workers and a real model in. `MODEL` defaults to the scripted
 reference decider, which costs nothing.
 
-The script has run end to end against a stand-in forge
-(`tests/fakes/gh_sandbox`, in `tests/test_first_run.py`), not against GitHub.
-The calls it makes to build the sandbox (`gh repo create`, `gh api`, `gh pr
-create`) are the part a stand-in cannot vouch for.
+The script is tested end to end against a stand-in forge
+(`tests/fakes/gh_sandbox`, in `tests/test_first_run.py`). Against GitHub,
+`setup` and `go` have been run once by the owner and did what is described
+here: the repository, the pull request, the review on file and the pause at
+the merge question. `approve` and `teardown` have not yet been run against
+GitHub.
 
 ## Results
 
@@ -660,8 +679,10 @@ is counted separately from a match.
 
 ## Limits
 
-- **Live runs are untested against GitHub.** `run --execute` has merged
-  pull requests on a stand-in `gh` and nowhere else. The worker commands are
+- **Live runs are all but untested against GitHub.** `run --execute` has
+  merged pull requests on a stand-in `gh` and nowhere else. On GitHub it
+  has read one pull request, sent one stand-in reviewer and stopped at the
+  merge question. The worker commands are
   yours to supply: this repo ships none, and the reviewers and fixers in the
   scenarios are scripted. A merge queue, or a required check GitHub is still
   waiting on, shows up as a refused merge the conductor may propose again

@@ -46,9 +46,10 @@ class Sandbox:
         change(state)
         self.gh.write_text(json.dumps(state))
 
-    def question(self) -> str:
-        out = self.run("inbox").stdout
-        return out.split("--question ")[1].split()[0]
+    def question(self, answer: str = "approve") -> str:
+        """The id of the open question, as the script's own status names it."""
+        out = self.run().stdout
+        return out.split(f"scripts/first-run {answer} ")[1].split()[0]
 
 
 @pytest.fixture
@@ -226,3 +227,98 @@ def test_every_step_but_setup_needs_a_sandbox_on_record(box):
 def test_help_and_an_unknown_step(box):
     assert "scripts/first-run setup" in box.run("help").stdout
     assert box.run("merge-everything").returncode == 2
+
+
+# --- where things stand, and the next command, at every stage --------------------------
+
+UNBROKEN = "conductor resume", "conductor inbox", "--question"   # hints that would not find this run
+
+
+def test_status_names_the_next_step_at_each_stage_and_changes_nothing(box):
+    first = box.run()
+    assert first.returncode == 0 and "Nothing is set up yet" in first.stdout
+    assert "scripts/first-run setup" in first.stdout and box.forge().get("calls", []) == []
+
+    setup = box.run("setup", typed="conductor-sandbox\n")
+    assert "the conductor has not run yet" in setup.stdout and "scripts/first-run go" in setup.stdout
+    assert "pull request #1 is open" in box.run("status").stdout
+
+    box.run("go")
+    before = {k: box.forge()[k] for k in ("prs", "repos")}
+    waiting = box.run().stdout
+    assert "waiting for your answer: merge conductor-sandbox#1 by squash" in waiting
+    qid = box.question()
+    assert f"scripts/first-run approve {qid}" in waiting and f"scripts/first-run deny {qid}" in waiting
+    assert {k: box.forge()[k] for k in ("prs", "repos")} == before and box.calls("pr", "merge") == []
+
+    done = box.run("approve", qid)
+    assert "pull request #1 is merged" in done.stdout and "Run:      ended" in done.stdout
+    assert "scripts/first-run teardown" in done.stdout
+
+
+def test_status_says_so_when_setup_did_not_finish(box):
+    made(box)
+    (box.dir / "sandbox").write_text("octo\nconductor-sandbox\n0\n")
+    out = box.run().stdout
+    assert "Setup did not finish" in out and "scripts/first-run teardown" in out
+
+
+def test_status_still_answers_when_github_does_not(box):
+    made(box)
+    out = box.run(CONDUCTOR_GH="/nonexistent/gh")
+    assert out.returncode == 0 and "unknown, GitHub did not answer" in out.stdout
+    assert "the conductor has not run yet" in out.stdout
+
+
+def test_every_hint_shown_is_one_of_this_scripts_commands(box):
+    """The conductor's own hints say `conductor resume first-run ...`, which
+    looks for the run in the default state directory and does not find it."""
+    made(box)
+    shown = [box.run("plan"), box.run("go"), box.run("inbox"), box.run("log"), box.run("go"),
+             box.run("approve", "deadbeef"), box.run("approve")]
+    qid = box.question()
+    shown += [box.run("approve", qid), box.run("go"), box.run("log"), box.run()]
+    for out in shown:
+        for broken in UNBROKEN:
+            assert broken not in out.stdout + out.stderr, (broken, out.args, out.stdout + out.stderr)
+    assert f"scripts/first-run approve {qid}   (or: scripts/first-run deny {qid})" in shown[1].stdout  # go
+    assert f"scripts/first-run approve {qid}" in shown[2].stdout  # inbox
+    assert len(box.calls("pr", "merge")) == 1
+
+
+def test_go_on_a_waiting_run_answers_nothing_and_says_what_is_open(box):
+    made(box)
+    box.run("go")
+    again = box.run("go")
+    assert again.returncode == 0 and "go does not answer questions" in again.stdout
+    assert f"scripts/first-run approve {box.question()}" in again.stdout
+    assert box.calls("pr", "merge") == []
+    assert len(list((box.dir / "pipeline" / "reviews").iterdir())) == 1  # and no second reviewer was sent
+
+
+def test_a_hold_or_continue_question_gets_its_own_two_commands(box, tmp_path):
+    made(box)
+    vague = tmp_path / "vague-reviewer"
+    vague.write_text("#!/bin/sh\necho 'Looks fine to me, I think.'\n")
+    vague.chmod(0o755)
+    out = box.run("go", REVIEWER_CMD=str(vague))
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert "waiting for your answer: conductor-sandbox#1:" in out.stdout
+    qid = box.question("hold")
+    assert f"scripts/first-run hold {qid}   (or: scripts/first-run continue {qid})" in out.stdout
+    assert f"scripts/first-run continue {qid}" in box.run().stdout
+    held = box.run("hold", qid)
+    assert held.returncode == 0, held.stdout + held.stderr
+    assert box.calls("pr", "merge") == [] and box.forge()["prs"]["octo/conductor-sandbox#1"]["state"] == "OPEN"
+
+
+def test_continue_is_checked_against_the_marker_like_approve(box, tmp_path):
+    made(box)
+    vague = tmp_path / "vague-reviewer"
+    vague.write_text("#!/bin/sh\necho 'Looks fine to me, I think.'\n")
+    vague.chmod(0o755)
+    box.run("go", REVIEWER_CMD=str(vague))
+    qid = box.question("hold")
+    box.edit(lambda state: state["repos"]["octo/conductor-sandbox"].update(description="A real project"))
+    refused = box.run("continue", qid)
+    assert refused.returncode == 1 and "not a private repository made by this script" in refused.stderr

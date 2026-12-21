@@ -1,14 +1,20 @@
 #!/usr/bin/env bash
 # A first live run of the conductor, on a throwaway private repository.
 #
+#   scripts/first-run                where things stand, and the next step                (changes nothing)
 #   scripts/first-run setup [name]   create the private repo and one small pull request   (writes to GitHub)
 #   scripts/first-run plan           what the conductor would do next                     (changes nothing)
-#   scripts/first-run go             run with --execute: review, then stop at the merge question
+#   scripts/first-run go             run with --execute, or carry a stopped run on: it stops at each question
 #   scripts/first-run inbox          the open question and the evidence for it
-#   scripts/first-run approve ID     answer the question with that id: this merges the pull request
+#   scripts/first-run approve ID     answer the question with that id: for a merge, this merges
 #   scripts/first-run deny ID        answer it the other way: nothing is merged
+#   scripts/first-run hold ID        answer a "hold or continue?" question: leave the pull request alone
+#   scripts/first-run continue ID    answer it the other way: let the conductor go on
 #   scripts/first-run log            the decisions the run made, and what the guards said
 #   scripts/first-run teardown       delete the throwaway repo and the local records
+#
+# Run with no step it says where things stand and prints the exact next
+# command, question id included.
 #
 # Everything is kept to the one repository `setup` creates. That repository
 # carries a marker in its description, and every step that acts checks that
@@ -37,9 +43,19 @@ BRANCH="first-run"
 say() { printf '%s\n' "$*"; }
 die() { printf 'first-run: %s\n' "$*" >&2; exit 1; }
 conductor() { uv run --quiet --project "$ROOT" conductor "$@"; }
+
+# The conductor's own hints name `conductor` commands, which would look for this run in the default place
+# and not find it. Show its output with those turned into this script's commands.
+shown() {
+    PYTHONUNBUFFERED=1 conductor "$@" 2>&1 | sed -E \
+        -e "s#conductor resume $THREAD --question ([0-9a-f]+) --approve \\| --deny( \\[--note \"\\.\\.\\.\"\\])?#scripts/first-run approve \\1   (or: scripts/first-run deny \\1)#" \
+        -e "s#conductor resume $THREAD --question ([0-9a-f]+) --hold \\| --continue( \\[--note \"\\.\\.\\.\"\\])?#scripts/first-run hold \\1   (or: scripts/first-run continue \\1)#" \
+        -e "s#\`?conductor resume $THREAD\`?#scripts/first-run go#" \
+        -e "s#\`?conductor inbox\`?#scripts/first-run inbox#"
+}
 quoted() { printf "'%s'" "${1//\'/\'\\\'\'}"; }   # one word for /bin/sh
 
-usage() { sed -n '2,11p' "$SELF" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,14p' "$SELF" | sed 's/^# \{0,1\}//'; }
 
 # The sandbox on record: sets owner, name, number. Dies if there is none.
 load() {
@@ -110,35 +126,119 @@ cmd_setup() {
     printf '# Ledger of the first-run sandbox\n\n<!-- conductor-policy\nconvention: %s squash\n-->\n' "$name" \
         > "$DIR/pipeline/LEDGER.md"
     say "Made $owner/$name with pull request #$number: $url"
-    say "Next: scripts/first-run plan    (reads only), then scripts/first-run go"
+    say
+    cmd_status
+}
+
+# How the saved run stands: sets state, kind, qid, what. state is "none" if the conductor has not run.
+standing() {
+    state=none kind="" qid="" what=""
+    [ -f "$DIR/state/threads/$THREAD.json" ] || return 0
+    { read -r state; read -r kind; read -r qid; read -r what; } < <(
+        conductor log "$THREAD" --json --state-dir "$DIR/state" | uv run --quiet --project "$ROOT" python -c '
+import json, sys
+d = json.load(sys.stdin)
+q = d.get("question") or {}
+if q.get("kind") == "merge":
+    what = "merge {} by {} at head {}".format(q.get("pr", "?"), q.get("method", "?"), str(q.get("head", "?"))[:12])
+elif q.get("kind") == "release":
+    what = "release of {}: {}".format(q.get("repo", "?"), q.get("action", "?"))
+else:
+    what = "{}: {}".format(q.get("pr", ""), q.get("question", ""))
+for line in (d.get("state", "?"), q.get("kind", ""), d.get("question_id", ""), what):
+    print(" ".join(str(line).split()) or "-")
+')
+}
+
+# Where things stand and the exact next command. Reads only.
+cmd_status() {
+    if [ ! -f "$DIR/sandbox" ]; then
+        say "Nothing is set up yet."
+        say "Next:  scripts/first-run setup      creates a private repository and one pull request, after asking"
+        say "All steps:  scripts/first-run help"
+        return 0
+    fi
+    load
+    if [ "$number" = 0 ]; then
+        say "Setup did not finish: $owner/$name was created, with no pull request on record."
+        say "Next:  scripts/first-run teardown   then setup again"
+        return 0
+    fi
+    local pr
+    pr="$("$GH" pr view "$number" --repo "$owner/$name" --json state --jq .state 2>/dev/null \
+          | tr '[:upper:]' '[:lower:]')" && [ -n "$pr" ] || pr="unknown, GitHub did not answer"
+    say "Sandbox:  $owner/$name (private), pull request #$number is $pr"
+    say "Records:  $DIR"
+    standing
+    case "$state" in
+        none)
+            say "Run:      the conductor has not run yet"
+            say "Next:  scripts/first-run plan       reads only: what it would do first"
+            say "       scripts/first-run go         acts: sends the reviewer, then stops before merging" ;;
+        waiting)
+            say "Run:      waiting for your answer: $what"
+            say "          evidence:  scripts/first-run inbox"
+            case "$kind" in
+                merge)
+                    say "Next:  scripts/first-run approve $qid    merges the pull request"
+                    say "       scripts/first-run deny $qid       does not" ;;
+                escalation)
+                    say "Next:  scripts/first-run hold $qid       leaves the pull request alone"
+                    say "       scripts/first-run continue $qid   lets the conductor go on" ;;
+                *)
+                    say "Next:  scripts/first-run approve $qid    (nothing is carried out: this conductor does not release)"
+                    say "       scripts/first-run deny $qid" ;;
+            esac ;;
+        running)
+            say "Run:      a conductor process is driving it right now" ;;
+        stopped | unstarted)
+            say "Run:      stopped part-way"
+            say "Next:  scripts/first-run go         carries it on from where it stopped" ;;
+        *)
+            say "Run:      ended ($state)"
+            say "Next:  scripts/first-run log        what it decided and why"
+            say "       scripts/first-run teardown   deletes the repository and these records, after asking" ;;
+    esac
 }
 
 cmd_plan() {
     load
-    conductor plan "${SCOPE[@]}" --model "${MODEL:-reference}"
+    shown plan "${SCOPE[@]}" --model "${MODEL:-reference}"
 }
 
 cmd_go() {
     load; check_marked
-    local workers=(--reviewer-cmd "${REVIEWER_CMD:-$(quoted "$SELF") _review}")
-    [ -z "${FIXER_CMD:-}" ] || workers+=(--fixer-cmd "$FIXER_CMD")
-    # No --unattended-merges, here or anywhere in this script: the merge is yours to approve.
-    conductor run "${SCOPE[@]}" --execute --model "${MODEL:-reference}" "${workers[@]}" \
-        --thread "$THREAD" --state-dir "$DIR/state"
+    local code=0
+    standing
+    if [ "$state" = none ]; then
+        local workers=(--reviewer-cmd "${REVIEWER_CMD:-$(quoted "$SELF") _review}")
+        [ -z "${FIXER_CMD:-}" ] || workers+=(--fixer-cmd "$FIXER_CMD")
+        # No --unattended-merges, here or anywhere in this script: the merge is yours to approve.
+        shown run "${SCOPE[@]}" --execute --model "${MODEL:-reference}" "${workers[@]}" \
+            --thread "$THREAD" --state-dir "$DIR/state" || code=$?
+    elif [ "$state" = waiting ]; then
+        say "The run is waiting on a question, and go does not answer questions."
+    else
+        shown resume "$THREAD" --state-dir "$DIR/state" || code=$?
+    fi
     say
-    say "From this script: scripts/first-run inbox, then scripts/first-run approve ID (or deny ID), with the id shown above."
+    cmd_status
+    return "$code"
 }
 
-cmd_inbox() { load; conductor inbox --state-dir "$DIR/state"; }
-cmd_log() { load; conductor log "$THREAD" --state-dir "$DIR/state"; }
+cmd_inbox() { load; shown inbox --state-dir "$DIR/state"; }
+cmd_log() { load; shown log "$THREAD" --state-dir "$DIR/state"; }
 
-cmd_answer() {   # cmd_answer approve|deny ID [note]
+cmd_answer() {   # cmd_answer approve|deny|hold|continue ID [note]
     load
-    [ -n "${2:-}" ] || { conductor inbox --state-dir "$DIR/state"; die "name the question: scripts/first-run $1 ID"; }
-    [ "$1" = deny ] || check_marked
-    local note=()
+    [ -n "${2:-}" ] || { cmd_status; die "name the question: scripts/first-run $1 ID"; }
+    case "$1" in approve | continue) check_marked ;; esac   # the two answers that let something happen
+    local note=() code=0
     [ -z "${3:-}" ] || note=(--note "$3")
-    conductor resume "$THREAD" --state-dir "$DIR/state" --question "$2" "--$1" ${note[@]+"${note[@]}"}
+    shown resume "$THREAD" --state-dir "$DIR/state" --question "$2" "--$1" ${note[@]+"${note[@]}"} || code=$?
+    say
+    cmd_status
+    return "$code"
 }
 
 cmd_teardown() {
@@ -189,10 +289,11 @@ case "${1:-}" in
     plan) cmd_plan ;;
     go) cmd_go ;;
     inbox) cmd_inbox ;;
-    approve | deny) cmd_answer "$@" ;;
+    approve | deny | hold | continue) cmd_answer "$@" ;;
     log) cmd_log ;;
     teardown) shift; cmd_teardown "$@" ;;
     _review) cmd_review ;;
-    -h | --help | help | "") usage ;;
+    "" | status) cmd_status ;;
+    -h | --help | help) usage ;;
     *) usage >&2; exit 2 ;;
 esac
