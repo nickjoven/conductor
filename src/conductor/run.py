@@ -36,7 +36,10 @@ def drive(graph: Any, config: dict[str, Any], inp: Any = None, owner: Owner | No
     pauses: list[Any] = []
     for _ in range(max_pauses):
         pauses = []
-        for chunk in graph.stream(inp, config, stream_mode="updates"):
+        # durability="sync": a step's checkpoint is on disk before the next step starts. With the default, the
+        # checkpoint is written while the next node already runs, and a run killed in between comes back without
+        # the decision it had acted on.
+        for chunk in graph.stream(inp, config, stream_mode="updates", durability="sync"):
             for node, update in chunk.items():
                 if node == "__interrupt__":
                     pauses = list(update)

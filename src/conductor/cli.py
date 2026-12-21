@@ -106,13 +106,13 @@ def cmd_sim(a: argparse.Namespace) -> int:
     sd = state_dir(a.state_dir)
     thread = a.thread or uuid.uuid4().hex[:8]
     meta = {"kind": "sim", "scenario": a.scenario, "model": a.model, "guards": not a.no_guards}
-    if threads.load_meta(sd, thread):
+    try:
+        make_decider(a.model)  # a bad --model must not leave a thread behind
+        threads.claim_meta(sd, thread, meta)
+    except threads.Taken:
         print(f"thread {thread} already holds a run; answer it with `conductor resume {thread}` "
               "or pick another --thread", file=sys.stderr)
         return 2
-    try:
-        make_decider(a.model)  # a bad --model must not leave a thread behind
-        threads.save_meta(sd, thread, meta)
     except ValueError as e:
         print(e, file=sys.stderr)
         return 2
@@ -474,9 +474,6 @@ def cmd_run(a: argparse.Namespace) -> int:
         return 2
     sd = state_dir(a.state_dir)
     thread = a.thread = a.thread or uuid.uuid4().hex[:8]  # kept, so an error can say which run to continue
-    if threads.load_meta(sd, thread):
-        print(f"thread {thread} already holds a run; move it on with `conductor resume {thread}`", file=sys.stderr)
-        return 2
     try:
         make_decider(a.model)
         meta = {"kind": "live", "pipeline_dir": str(pdir.resolve()), "owner": owner, "repos": repos, "model": a.model,
@@ -484,7 +481,10 @@ def cmd_run(a: argparse.Namespace) -> int:
                 "unattended": bool(a.unattended_merges), "wait_seconds": a.wait_seconds,
                 "worker_timeout": a.worker_timeout, "prs": only, "max_steps": a.max_steps, "guards": True,
                 "require_checks": bool(a.require_checks)}
-        threads.save_meta(sd, thread, meta)
+        threads.claim_meta(sd, thread, meta)
+    except threads.Taken:
+        print(f"thread {thread} already holds a run; move it on with `conductor resume {thread}`", file=sys.stderr)
+        return 2
     except ValueError as e:
         print(e, file=sys.stderr)
         return 2
@@ -706,6 +706,11 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(a, "thread", None):
             print(f"the run is saved; continue it with: conductor resume {a.thread}", file=sys.stderr)
         return 2
+    except KeyboardInterrupt:  # Ctrl-C: a worker that was out has been stopped (see `run_worker`)
+        print("\ninterrupted", file=sys.stderr)
+        if getattr(a, "thread", None):
+            print(f"the run is saved; continue it with: conductor resume {a.thread}", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":

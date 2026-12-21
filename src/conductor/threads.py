@@ -149,6 +149,24 @@ def save_meta(sd: Path, thread: str, meta: dict[str, Any]) -> None:
     (sd / "threads" / f"{thread}.json").write_text(json.dumps(meta))
 
 
+class Taken(Exception):
+    """The thread name already holds a run."""
+
+
+def claim_meta(sd: Path, thread: str, meta: dict[str, Any]) -> None:
+    """Start a run under this name, or raise `Taken`. The file is created
+    only if it is not there, in one step, so of two runs started at once
+    under one name only one goes ahead."""
+    if not THREAD_RE.fullmatch(thread):
+        raise ValueError(f"a thread name is letters, digits, dash or underscore, not {thread!r}")
+    try:
+        fd = os.open(sd / "threads" / f"{thread}.json", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError as e:
+        raise Taken(thread) from e
+    with os.fdopen(fd, "w") as fh:
+        fh.write(json.dumps(meta))
+
+
 def policy_of(meta: dict[str, Any]) -> Policy:
     """The policy a run works under. A live run reads its ledger again each
     time it is opened and each time it looks at the forge (see `keep_current`),

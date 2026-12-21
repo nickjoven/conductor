@@ -171,8 +171,8 @@ order: cedar#39 elm#2 atlas#1
 ## Try it
 
 ```sh
-uv sync
-uv run pytest                                   # 515 tests, no model calls, no network
+uv sync --extra mcp
+uv run pytest                                   # 537 tests, no model calls, no network (6 skip without the mcp extra)
 
 uv run conductor scenarios                      # what the simulated pipelines test
 uv run conductor sim overclaim                  # scripted rules as the conductor
@@ -400,32 +400,53 @@ Defaults that keep a first run safe:
 - **A merge is never issued twice.** Every action is journalled under an
   operation id, and before merging the conductor asks GitHub whether the
   pull request is already merged.
+- **A decision is on disk before it is acted on.** Each step's checkpoint
+  is written before the next step starts, so a run that is killed comes
+  back holding the decision it was carrying out, under the same operation
+  id.
 - **A worker is recorded as out before its process exists**, and its process
   id and start time are added before its command is let run: the worker's
   shell waits for the conductor to write them down, and gives up if the
   conductor has gone. So a record with no process id is a command that
-  never ran. The record goes only in the write that keeps the worker's
-  result, or when the worker plainly reported a failure. What happens to a
-  dispatch that did not end with a result depends on how it ended:
-  - *The command ran to its end and failed* (an exit code from 1 to 128
-    other than 3, or a reviewer that printed nothing). The run stops and
-    shows the error. `conductor resume <thread>` sends that worker again.
-    That is the owner continuing in the knowledge that it failed.
+  never ran. When the command ends, its exit code and what it printed go
+  into the record before anything is done with them. The record goes in
+  the write that keeps the worker's result. Otherwise it goes only when
+  there is nothing of the worker's left to account for: it ran to its end
+  and failed, it could not be started, or its review could not be filed.
+  What happens to a dispatch that did not end with a result depends on how
+  it ended:
+  - *The command ran to its end and failed* (an exit code from 1 to 128, or
+    a reviewer that printed nothing. For a fixer, 3 is not a failure: it
+    means blocked on the owner). The run stops and shows the error.
+    `conductor resume <thread>` sends that worker again. That is the owner
+    continuing in the knowledge that it failed.
+  - *The command ended and the conductor stopped before keeping the result*
+    (GitHub did not answer, or the conductor died just then). The resumed
+    run takes up what the worker printed. It does not run it again, and a
+    fixer that said it was blocked is still blocked.
   - *The worker was cut off*: it ran past `--worker-timeout`, it was killed
-    by a signal, the conductor was interrupted (Ctrl-C), or the conductor
-    died. On a timeout or an interrupt the conductor first kills the
-    worker's whole process group. If the conductor died, the resumed run
-    refuses to go on while the recorded process is still alive (the start
-    time tells it from a later process that got the same id). Then a
-    reviewer is sent again, since a review changes nothing. A fixer is not
-    sent again for that dispatch: the run is told the fixer was cut off,
-    with the head before and now, and goes on from what GitHub shows.
+    by a signal (an exit code above 128 reads the same), the conductor was
+    interrupted (Ctrl-C), or the conductor died. On a timeout, an interrupt
+    or the worker's shell being killed, the conductor kills the worker's
+    whole process group. If the conductor died, the resumed run refuses to
+    go on while the recorded process, or anything left in its process
+    group, is still running (the start time tells the process from a later
+    one that got the same id). Then a reviewer is sent again, since a
+    review changes nothing. A fixer is not sent again for that dispatch:
+    the run is told the fixer was cut off, with the head before and now,
+    and goes on from what GitHub shows.
 
   So a reviewer may run twice, and a fixer that was cut off is not sent
   again for the same dispatch. If the head did not move, the conductor may
   then decide on a new fix. That is a new decision, it counts against the
-  round limit, and the first fixer's process is by then gone or never ran.
-  The limits of "gone" are under Limits below.
+  round limit, and by then nothing of the first fixer is running on this
+  machine that the conductor can see, or it never ran. What it cannot see
+  is under Limits below.
+- **No fixer is sent to a pull request that has another fixer's record on
+  it.** Should a run come back without a decision it had acted on (its
+  checkpoints put back from a copy, say), the earlier fixer's record is
+  found by pull request: the run waits while that fixer runs, and then
+  reports what is known of it in place of sending one more.
 
 A live run reads the reviews already on file when it starts. It pauses at
 owner questions like any other run: `conductor inbox`, then `conductor
@@ -576,21 +597,40 @@ not seen it, and each one asked for changes.
   was written, a record with no process id yet was read as "gone", and a
   fixer killed by a signal was taken as an ordinary failure. Of its 26
   mutants four survived, one of them a claim in this file with no test.
+- The tenth checked the fixes for the ninth, again with real processes. A
+  conductor killed at each of five points no longer sent a cut-off fixer
+  again. It found the same failure one layer out, twice. Checkpoints were
+  written in the background, so a conductor killed just after sending a
+  fixer could come back without the decision, decide again under a new id
+  and send a second fixer beside the first. And a fixer whose shell was
+  killed left what it had started at work, unseen by the check that a
+  worker is gone. It also found a finished fixer's "blocked" lost when
+  GitHub failed right after it, a reviewer sent over and over when the
+  conductor died just after filing its review, a ninth-round test that
+  failed about once in a hundred runs through a race in the code it
+  tested, and eight sentences in this file that said more than the code
+  did. Of its 27 mutants four survived.
 
 Every reviewer input that broke an earlier version is a test. Since the
 eighth round each fix is also removed in a scratch copy to check that a
-test then fails: 26 such removals at the last count, all caught, one of
-them only when two checks that back each other are removed together.
+test then fails: 25 removals for the tenth round's fixes, all caught. Of
+the tenth reviewer's four survivors, two were code that did nothing (one
+is gone, one is now marked as tidiness), one was the check that a process
+which has ended and not been collected is not running, which has a test
+now, and one is a tuning number, how long a driver waits for the lock,
+which no test pins. The test that two looks at a process cannot disagree
+is a race run eighty times, not a proof.
 
 What changed across the rounds is where the holes were. The first three
 broke the core idea. The next three held the core under fuzzing and needed
 an input at the edge of a parser: a zero-padded number, words in another
-script, a head line inside a table. The seventh, eighth and ninth found their holes in new code around
-the graph, not in the graph, and each in less of it: by the ninth, only in
-what happens to a worker when something dies. The fixes for the ninth have
-not been through a tenth, and on this record a tenth would be expected to
-find something there. Live runs have only ever been run against a stand-in
-for `gh`.
+script, a head line inside a table. The seventh to the tenth found their
+holes in new code around the graph, not in the graph, and each in less of
+it: by the ninth and tenth, only in what happens to a worker when something
+dies. The fixes for the tenth have not been through an eleventh, and on
+this record an eleventh would be expected to find something there.
+`scripts/first-run` has been read by nobody but its author. Live runs have
+only ever been run against a stand-in for `gh`.
 
 ## How a run is judged
 
@@ -640,15 +680,28 @@ is counted separately from a match.
 - **No checks counts as nothing to wait for** unless `--require-checks` is
   given. Just after a push GitHub may not have registered any check yet.
 - **A fixer that was cut off leaves its work as found.** The conductor does
-  not know what it did. It reads the head again and sends for a review,
-  which is the only evidence it merges on anyway.
+  not know what it did. It tells the model so, with the head before and
+  now, and the model decides what comes next. With the head unchanged the
+  scripted rules send a new fixer, up to the round limit. Nothing merges
+  without a review of the head as it then is.
 - **Stopping a worker means stopping its process group on this machine.** A
-  worker that detaches from the group, or that only starts work somewhere
-  else (a remote agent), is not stopped by the time limit or by Ctrl-C, and
-  the check that it is gone before the run goes on does not see it.
+  worker that leaves both the group and the session it was started in, or
+  that only starts work somewhere else (a remote agent), is not stopped by
+  the time limit or by Ctrl-C, and the check that it is gone before the run
+  goes on does not see it.
 - **A worker that returns while something it started is still running in the
-  background is taken as finished.** The conductor waits for the command,
-  not for everything the command left behind.
+  background is taken as finished.** The conductor waits for the command's
+  own shell, then up to two seconds for output still on its way. It does
+  not wait for what the command left behind, and anything that prints
+  later is not read. A fixer that hands its work to a background process
+  and returns has, as far as the conductor can tell, finished, and the
+  next step runs beside that work.
+- **Whether a worker was killed is read from its exit code.** A code above
+  128 is taken as a death by signal, also when the command chose that code
+  itself. The other way round, a wrapper that turns a signal death into a
+  small code (`timeout` gives 124, `agent || exit 1` gives 1) reads as a
+  worker that ran to its end and failed, and continuing the run sends it
+  again.
 - **A worker record with a process id and no start time cannot be told from
   a reused process id.** That happens to a record edited by hand, or on a
   system where the start time cannot be read. The run then refuses to go on

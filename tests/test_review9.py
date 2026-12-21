@@ -117,7 +117,7 @@ def test_a_fixer_killed_by_a_signal_is_cut_off_and_not_sent_again(rig, capsys, d
     marks = r.tmp / "marks"
     dying = f'echo start >> "{marks}"; {death}; echo survived >> "{marks}"'
     assert r.run("--fixer-cmd", dying, "--reviewer-cmd", str(FAKES / "reviewer"), "--unattended-merges") == 2
-    assert "was killed" in capsys.readouterr().err
+    assert "killed by a signal" in capsys.readouterr().err
     kept = json.loads((r.sd / "threads" / "t.world.json").read_text())
     assert [m["role"] for m in kept["inflight"].values()] == ["fixer"]
     r.set("atlas#3", head=sha("it had pushed"), defects=[])
