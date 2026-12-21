@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""The stand-in `gh` plus the few calls scripts/first-run makes to build its
+sandbox: creating, viewing and deleting a repository, making a branch and a
+commit through the API, opening a pull request. Same state file as `gh`
+($FAKE_GH_STATE), with the repositories under "repos". Everything else is
+handed to `gh` next to this file.
+
+`no_delete` in the state makes `repo delete` fail, as a token without the
+right does. A call this file does not know and `gh` does not know exits 2.
+"""
+import hashlib
+import json
+import os
+import sys
+
+path = os.environ["FAKE_GH_STATE"]
+argv = sys.argv[1:]
+
+VIEW_JQ = '(.isPrivate | tostring) + " " + .description'
+
+
+def opt(name):
+    return argv[argv.index(name) + 1] if name in argv else None
+
+
+def fields():
+    out = {}
+    for i, a in enumerate(argv):
+        if a == "-f":
+            k, _, v = argv[i + 1].partition("=")
+            out[k] = v
+    return out
+
+
+def mine():
+    if argv[:2] in (["repo", "create"], ["repo", "view"], ["repo", "delete"], ["pr", "create"]):
+        return True
+    return argv[:1] == ["api"] and any(a.startswith("repos/") for a in argv)
+
+
+if not mine():
+    os.execv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "gh"), ["gh", *argv])
+
+state = json.load(open(path))
+state.setdefault("calls", []).append(argv)
+repos = state.setdefault("repos", {})
+
+
+def done(text="", code=0):
+    json.dump(state, open(path + ".tmp", "w"), indent=1)
+    os.replace(path + ".tmp", path)
+    if text:
+        print(text, file=sys.stderr if code else sys.stdout)
+    sys.exit(code)
+
+
+def sha(seed):
+    return hashlib.sha1(seed.encode()).hexdigest()
+
+
+if argv[:2] == ["repo", "create"]:
+    full = argv[2]
+    if full in repos:
+        done(f"{full} already exists", 1)
+    repos[full] = {"private": "--private" in argv, "description": opt("--description") or "",
+                   "branches": {"main": sha(full)} if "--add-readme" in argv else {}, "emails": []}
+    done(f"https://github.com/{full}")
+if argv[:2] == ["repo", "view"]:
+    repo = repos.get(argv[2])
+    if repo is None:
+        done(f"no repository {argv[2]}", 1)
+    if opt("--json") != "description,isPrivate" or opt("--jq") != VIEW_JQ:
+        done("this stand-in answers one question about a repository", 2)
+    done(f"{str(repo['private']).lower()} {repo['description']}")
+if argv[:2] == ["repo", "delete"]:
+    if "--yes" not in argv or argv[2] not in repos:
+        done("nothing to delete", 1)
+    if state.get("no_delete"):
+        done("HTTP 403: Must have admin rights to Repository.", 1)
+    del repos[argv[2]]
+    for key in [k for k in state["prs"] if k.startswith(argv[2] + "#")]:
+        del state["prs"][key]
+    done()
+if argv[:2] == ["pr", "create"]:
+    full, branch = opt("--repo"), opt("--head")
+    repo = repos.get(full)
+    if repo is None or branch not in repo["branches"] or opt("--base") not in repo["branches"]:
+        done("no such repository or branch", 1)
+    number = 1 + sum(k.startswith(full + "#") for k in state["prs"])
+    state["prs"][f"{full}#{number}"] = {"state": "OPEN", "head": repo["branches"][branch], "branch": branch,
+                                        "checks": "NONE", "title": opt("--title") or ""}
+    done(f"https://github.com/{full}/pull/{number}")
+
+# gh api repos/<owner>/<name>[/...]
+target = next(a for a in argv if a.startswith("repos/"))
+parts = target.split("/")
+full, rest = "/".join(parts[1:3]), "/".join(parts[3:])
+repo = repos.get(full)
+if repo is None:
+    done("HTTP 404: Not Found", 1)
+if rest == "" and opt("--jq") == ".default_branch":
+    done("main")
+if rest.startswith("git/ref/heads/") and opt("--jq") == ".object.sha":
+    branch = rest[len("git/ref/heads/"):]
+    done(repo["branches"][branch]) if branch in repo["branches"] else done("HTTP 404: Not Found", 1)
+if rest == "git/refs":
+    f = fields()
+    if f.get("sha") not in repo["branches"].values() or not f.get("ref", "").startswith("refs/heads/"):
+        done("HTTP 422: Reference update failed", 1)
+    repo["branches"][f["ref"][len("refs/heads/"):]] = f["sha"]
+    done(f["ref"])
+if rest.startswith("contents/") and opt("-X") == "PUT":
+    f = fields()
+    if f.get("branch") not in repo["branches"] or not f.get("content") or not f.get("message"):
+        done("HTTP 422: Invalid request", 1)
+    repo["emails"] += [f.get("author[email]", "GITHUB-DEFAULT"), f.get("committer[email]", "GITHUB-DEFAULT")]
+    repo["branches"][f["branch"]] = sha(repo["branches"][f["branch"]] + f["content"])
+    done(repo["branches"][f["branch"]])
+done(f"this stand-in does not know: {' '.join(argv)}", 2)

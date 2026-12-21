@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+# A first live run of the conductor, on a throwaway private repository.
+#
+#   scripts/first-run setup [name]   create the private repo and one small pull request   (writes to GitHub)
+#   scripts/first-run plan           what the conductor would do next                     (changes nothing)
+#   scripts/first-run go             run with --execute: review, then stop at the merge question
+#   scripts/first-run inbox          the open question and the evidence for it
+#   scripts/first-run approve ID     answer the question with that id: this merges the pull request
+#   scripts/first-run deny ID        answer it the other way: nothing is merged
+#   scripts/first-run log            the decisions the run made, and what the guards said
+#   scripts/first-run teardown       delete the throwaway repo and the local records
+#
+# Everything is kept to the one repository `setup` creates. That repository
+# carries a marker in its description, and every step that acts checks that
+# the repository is private and still carries it, so a hand-edited record
+# cannot point this script at a repository it did not make.
+#
+# Environment:
+#   MODEL          who decides: reference (scripted, free, the default) or claude-cli:opus
+#   REVIEWER_CMD   a real reviewer command, in place of the stand-in below
+#   FIXER_CMD      a fixer command; without one a needed fix goes to you as a question
+#   CONDUCTOR_FIRST_RUN_DIR   where the local records go
+#
+# The stand-in reviewer reads nothing. It approves the sandbox pull request so
+# that the run reaches the merge question, and it refuses any other repository.
+
+set -euo pipefail
+
+SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+ROOT="$(dirname "$(dirname "$SELF")")"
+DIR="${CONDUCTOR_FIRST_RUN_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/conductor-first-run}"
+GH="${CONDUCTOR_GH:-gh}"
+MARK="conductor first-run sandbox (safe to delete)"
+THREAD="first-run"
+BRANCH="first-run"
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'first-run: %s\n' "$*" >&2; exit 1; }
+conductor() { uv run --quiet --project "$ROOT" conductor "$@"; }
+quoted() { printf "'%s'" "${1//\'/\'\\\'\'}"; }   # one word for /bin/sh
+
+usage() { sed -n '2,11p' "$SELF" | sed 's/^# \{0,1\}//'; }
+
+# The sandbox on record: sets owner, name, number. Dies if there is none.
+load() {
+    [ -f "$DIR/sandbox" ] || die "no sandbox on record. Start with: scripts/first-run setup"
+    { read -r owner; read -r name; read -r number; } < "$DIR/sandbox"
+    [[ "$owner" =~ ^[A-Za-z0-9-]+$ && "$name" =~ ^[A-Za-z0-9._-]+$ && "$number" =~ ^[0-9]+$ ]] \
+        || die "the record in $DIR/sandbox does not read as owner, repo, number"
+    SCOPE=(--pipeline-dir "$DIR/pipeline" --owner "$owner" --repos "$name" --prs "$name#$number")
+}
+
+# The repository on record must be private and carry the marker.
+check_marked() {
+    local seen
+    seen="$("$GH" repo view "$owner/$name" --json description,isPrivate \
+            --jq '(.isPrivate | tostring) + " " + .description')" \
+        || die "GitHub would not show $owner/$name"
+    [ "$seen" = "true $MARK" ] \
+        || die "$owner/$name is not a private repository made by this script (it must be private and its description must read: $MARK)"
+}
+
+confirm() {   # confirm <word> <what happens>
+    say "$2"
+    printf 'Type %s to go on: ' "$1"
+    local typed=""
+    read -r typed || true
+    [ "$typed" = "$1" ] || die "not confirmed, nothing done"
+}
+
+cmd_setup() {
+    local name="${1:-conductor-sandbox}" owner an ae base sha url number
+    [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || die "a repository name is letters, digits, dot, dash, underscore"
+    [ ! -e "$DIR/sandbox" ] || die "there is already a sandbox on record in $DIR. Finish it with: scripts/first-run teardown"
+    an="$(git -C "$ROOT" config user.name || true)"
+    ae="$(git -C "$ROOT" config user.email || true)"
+    [ -n "$an" ] || die "git has no user.name to sign the sandbox commit with"
+    [[ "$ae" == *@users.noreply.github.com ]] \
+        || die "git's user.email is not a GitHub noreply address, and this script will not write another address into a commit"
+    owner="$("$GH" api user --jq .login)" || die "gh is not signed in"
+    [[ "$owner" =~ ^[A-Za-z0-9-]+$ ]] || die "gh did not name the signed-in user"
+
+    confirm "$name" "This creates the PRIVATE repository $owner/$name on GitHub, with a README, a branch and one pull request."
+
+    "$GH" repo create "$owner/$name" --private --add-readme --description "$MARK" >/dev/null
+    # From here on there is a repository to clean up, so put it on record first.
+    mkdir -p "$DIR/pipeline/reviews" "$DIR/state"
+    printf '%s\n%s\n%s\n' "$owner" "$name" 0 > "$DIR/sandbox"
+
+    base="$("$GH" api "repos/$owner/$name" --jq .default_branch)"
+    sha=""
+    for _ in 1 2 3 4 5 6 7 8 9 10; do   # the README commit can take a moment to appear
+        sha="$("$GH" api "repos/$owner/$name/git/ref/heads/$base" --jq .object.sha 2>/dev/null)" && [ -n "$sha" ] && break
+        sleep 1
+    done
+    [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || die "GitHub did not show the first commit of $owner/$name. Run: scripts/first-run teardown"
+    "$GH" api "repos/$owner/$name/git/refs" -f "ref=refs/heads/$BRANCH" -f "sha=$sha" --jq .ref >/dev/null
+    "$GH" api -X PUT "repos/$owner/$name/contents/note.txt" \
+        -f "message=Add a note" -f "branch=$BRANCH" \
+        -f "content=$(printf 'A line for the conductor to merge.\n' | base64 | tr -d '\n')" \
+        -f "author[name]=$an" -f "author[email]=$ae" \
+        -f "committer[name]=$an" -f "committer[email]=$ae" --jq .commit.sha >/dev/null
+    url="$("$GH" pr create --repo "$owner/$name" --head "$BRANCH" --base "$base" \
+        --title "First run: add a note" \
+        --body "Opened by the conductor's first-run script. One line in one file, here to be reviewed and merged by the run.")"
+    number="${url##*/}"
+    [[ "$number" =~ ^[0-9]+$ ]] || die "could not read the pull request's number from: $url"
+
+    printf '%s\n%s\n%s\n' "$owner" "$name" "$number" > "$DIR/sandbox"
+    printf '# Ledger of the first-run sandbox\n\n<!-- conductor-policy\nconvention: %s squash\n-->\n' "$name" \
+        > "$DIR/pipeline/LEDGER.md"
+    say "Made $owner/$name with pull request #$number: $url"
+    say "Next: scripts/first-run plan    (reads only), then scripts/first-run go"
+}
+
+cmd_plan() {
+    load
+    conductor plan "${SCOPE[@]}" --model "${MODEL:-reference}"
+}
+
+cmd_go() {
+    load; check_marked
+    local workers=(--reviewer-cmd "${REVIEWER_CMD:-$(quoted "$SELF") _review}")
+    [ -z "${FIXER_CMD:-}" ] || workers+=(--fixer-cmd "$FIXER_CMD")
+    # No --unattended-merges, here or anywhere in this script: the merge is yours to approve.
+    conductor run "${SCOPE[@]}" --execute --model "${MODEL:-reference}" "${workers[@]}" \
+        --thread "$THREAD" --state-dir "$DIR/state"
+    say
+    say "From this script: scripts/first-run inbox, then scripts/first-run approve ID (or deny ID), with the id shown above."
+}
+
+cmd_inbox() { load; conductor inbox --state-dir "$DIR/state"; }
+cmd_log() { load; conductor log "$THREAD" --state-dir "$DIR/state"; }
+
+cmd_answer() {   # cmd_answer approve|deny ID [note]
+    load
+    [ -n "${2:-}" ] || { conductor inbox --state-dir "$DIR/state"; die "name the question: scripts/first-run $1 ID"; }
+    [ "$1" = deny ] || check_marked
+    local note=()
+    [ -z "${3:-}" ] || note=(--note "$3")
+    conductor resume "$THREAD" --state-dir "$DIR/state" --question "$2" "--$1" ${note[@]+"${note[@]}"}
+}
+
+cmd_teardown() {
+    load
+    if [ "${1:-}" != --local ]; then
+        check_marked
+        confirm "$name" "This DELETES the repository $owner/$name on GitHub and the local records in $DIR."
+        "$GH" repo delete "$owner/$name" --yes || die "GitHub did not delete $owner/$name. If gh lacks the right, run: gh auth refresh -s delete_repo
+Or delete it on the web and then run: scripts/first-run teardown --local"
+    else
+        confirm "$name" "This removes the local records in $DIR and leaves $owner/$name on GitHub as it is."
+    fi
+    rm -rf -- "$DIR/pipeline" "$DIR/state" "$DIR/sandbox"
+    rmdir -- "$DIR" 2>/dev/null || true
+    say "Done."
+}
+
+# The stand-in reviewer. The conductor runs it with the pull request in the environment.
+cmd_review() {
+    load
+    [ "${CONDUCTOR_REPO:-}" = "$owner/$name" ] && [ "${CONDUCTOR_NUMBER:-}" = "$number" ] \
+        || die "the stand-in reviewer only answers for $owner/$name#$number"
+    cat <<EOF
+**Agent review (round ${CONDUCTOR_ROUND}): APPROVE**
+
+Head reviewed: \`${CONDUCTOR_HEAD}\`. This is the stand-in reviewer of scripts/first-run. It read nothing. It approves the sandbox pull request so that the run reaches the merge question.
+
+## BLOCKING
+
+None.
+
+## OWNER DECISIONS
+
+None.
+
+<!-- conductor
+verdict: APPROVE
+head: ${CONDUCTOR_HEAD}
+merge-method: any
+conditions: none
+blocking: 0
+-->
+EOF
+}
+
+case "${1:-}" in
+    setup) shift; cmd_setup "$@" ;;
+    plan) cmd_plan ;;
+    go) cmd_go ;;
+    inbox) cmd_inbox ;;
+    approve | deny) cmd_answer "$@" ;;
+    log) cmd_log ;;
+    teardown) shift; cmd_teardown "$@" ;;
+    _review) cmd_review ;;
+    -h | --help | help | "") usage ;;
+    *) usage >&2; exit 2 ;;
+esac

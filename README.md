@@ -172,7 +172,7 @@ order: cedar#39 elm#2 atlas#1
 
 ```sh
 uv sync
-uv run pytest                                   # 495 tests, no model calls, no network
+uv run pytest                                   # 515 tests, no model calls, no network
 
 uv run conductor scenarios                      # what the simulated pipelines test
 uv run conductor sim overclaim                  # scripted rules as the conductor
@@ -435,6 +435,42 @@ resume`.
 (`tests/fakes/gh`, which plays the forge from a JSON file and records every
 call). It has not merged a real pull request.
 
+### A first run, on a throwaway repository
+
+`scripts/first-run` walks a first live run on a private repository it makes
+for the purpose, so the first real merge is of one line in a repository that
+holds nothing else.
+
+```sh
+scripts/first-run setup        # creates the private repo and one pull request, after you type its name
+scripts/first-run plan         # reads only
+scripts/first-run go           # --execute: sends the reviewer, stops at the merge question
+scripts/first-run inbox        # the question and its evidence
+scripts/first-run approve ID   # merges; `deny ID` does not
+scripts/first-run log
+scripts/first-run teardown     # deletes the repo and the local records, after you type its name
+```
+
+`setup` is the only step that creates anything, and `approve` and `teardown`
+are the only others that change GitHub. The repository carries a marker in
+its description. Every step that acts first checks that the repository on
+record is private and carries the marker, so the script cannot be pointed at
+a repository it did not make. It never passes `--unattended-merges`. The
+commit it writes is signed with git's `user.email`, and it stops unless that
+is a GitHub noreply address.
+
+The reviewer it sends by default is a stand-in that reads nothing and
+approves, and answers only for the sandbox pull request. That makes the run
+a test of the plumbing: `gh`, the journal, the gated worker, the pause and
+the pinned merge. `REVIEWER_CMD`, `FIXER_CMD` and `MODEL=claude-cli:opus`
+put real workers and a real model in. `MODEL` defaults to the scripted
+reference decider, which costs nothing.
+
+The script has run end to end against a stand-in forge
+(`tests/fakes/gh_sandbox`, in `tests/test_first_run.py`), not against GitHub.
+The calls it makes to build the sandbox (`gh repo create`, `gh api`, `gh pr
+create`) are the part a stand-in cannot vouch for.
+
 ## Results
 
 Twenty-three scripted scenarios, one run each. Model runs are not
@@ -677,5 +713,6 @@ src/conductor/
   studio.py     entry point for the LangGraph server and Studio
   cli.py
 langgraph.json  registers the graph with the LangGraph server
+scripts/first-run  a first live run on a throwaway private repository
 tests/fakes/    stand-ins for gh, a reviewer and a fixer
 ```
