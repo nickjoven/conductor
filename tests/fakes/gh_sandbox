@@ -6,7 +6,10 @@ commit through the API, opening a pull request. Same state file as `gh`
 handed to `gh` next to this file.
 
 `no_delete` in the state makes `repo delete` fail, as a token without the
-right does. A call this file does not know and `gh` does not know exits 2.
+right does. `fail` in the state is a list of call beginnings, each a list of
+words: a call that starts with one of them fails and changes nothing.
+`create_fails_late` makes `repo create` make the repository and then report
+a failure. A call this file does not know and `gh` does not know exits 2.
 """
 import hashlib
 import json
@@ -60,12 +63,16 @@ def sha(seed):
     return hashlib.sha1(seed.encode()).hexdigest()
 
 
+if any(argv[:len(start)] == start for start in state.get("fail", [])):
+    done("HTTP 500: the stand-in was told to fail this call", 1)
 if argv[:2] == ["repo", "create"]:
     full = argv[2]
     if full in repos:
         done(f"{full} already exists", 1)
     repos[full] = {"private": "--private" in argv, "description": opt("--description") or "",
                    "branches": {"main": sha(full)} if "--add-readme" in argv else {}, "emails": []}
+    if state.get("create_fails_late"):
+        done("HTTP 502: Bad Gateway", 1)
     done(f"https://github.com/{full}")
 if argv[:2] == ["repo", "view"]:
     repo = repos.get(argv[2])

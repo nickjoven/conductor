@@ -11,6 +11,7 @@
 #   scripts/first-run hold ID        answer a "hold or continue?" question: leave the pull request alone
 #   scripts/first-run continue ID    answer it the other way: let the conductor go on
 #   scripts/first-run log            the decisions the run made, and what the guards said
+#   scripts/first-run restart        forget the saved run and keep the repo, so that go starts a new one
 #   scripts/first-run teardown       delete the throwaway repo and the local records
 #
 # Run with no step it says where things stand and prints the exact next
@@ -18,13 +19,15 @@
 #
 # Everything is kept to the one repository `setup` creates. That repository
 # carries a marker in its description, and every step that acts checks that
-# the repository is private and still carries it, so a hand-edited record
-# cannot point this script at a repository it did not make.
+# the repository is private and still carries it, and that the saved run is
+# a run on that repository, so a hand-edited record cannot point this script
+# at a repository it did not make.
 #
-# Environment:
+# Environment, read when a run starts (the first go, or the first after restart):
 #   MODEL          who decides: reference (scripted, free, the default) or claude-cli:opus
 #   REVIEWER_CMD   a real reviewer command, in place of the stand-in below
 #   FIXER_CMD      a fixer command; without one a needed fix goes to you as a question
+# Environment, read every time:
 #   CONDUCTOR_FIRST_RUN_DIR   where the local records go
 #
 # The stand-in reviewer reads nothing. It approves the sandbox pull request so
@@ -39,6 +42,10 @@ GH="${CONDUCTOR_GH:-gh}"
 MARK="conductor first-run sandbox (safe to delete)"
 THREAD="first-run"
 BRANCH="first-run"
+# What the conductor takes for a repository name is a letter, then letters, digits, dot, dash, underscore. Lower
+# case only here, because the conductor names a repository in lower case and GitHub does not tell the cases apart.
+NAME_RE='^[a-z][a-z0-9._-]{0,99}$'
+OWNER_RE='^[A-Za-z0-9][A-Za-z0-9-]{0,38}$'   # never a leading dash: it is passed as a word to gh and to the conductor
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'first-run: %s\n' "$*" >&2; exit 1; }
@@ -55,25 +62,47 @@ shown() {
 }
 quoted() { printf "'%s'" "${1//\'/\'\\\'\'}"; }   # one word for /bin/sh
 
-usage() { sed -n '2,14p' "$SELF" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,15p' "$SELF" | sed 's/^# \{0,1\}//'; }
+bare() { [ "$#" -eq 1 ] || { say "first-run: $1 takes nothing after it" >&2; usage >&2; exit 2; }; }
 
 # The sandbox on record: sets owner, name, number. Dies if there is none.
 load() {
     [ -f "$DIR/sandbox" ] || die "no sandbox on record. Start with: scripts/first-run setup"
-    { read -r owner; read -r name; read -r number; } < "$DIR/sandbox"
-    [[ "$owner" =~ ^[A-Za-z0-9-]+$ && "$name" =~ ^[A-Za-z0-9._-]+$ && "$number" =~ ^[0-9]+$ ]] \
+    owner="" name="" number=""
+    { read -r owner && read -r name && read -r number; } < "$DIR/sandbox" || true   # a short record fails the check below
+    [[ "$owner" =~ $OWNER_RE && "$name" =~ $NAME_RE && "$number" =~ ^[0-9]+$ ]] \
         || die "the record in $DIR/sandbox does not read as owner, repo, number"
     SCOPE=(--pipeline-dir "$DIR/pipeline" --owner "$owner" --repos "$name" --prs "$name#$number")
 }
 
+seen() { "$GH" repo view "$owner/$name" --json description,isPrivate --jq '(.isPrivate | tostring) + " " + .description'; }
+
 # The repository on record must be private and carry the marker.
 check_marked() {
     local seen
-    seen="$("$GH" repo view "$owner/$name" --json description,isPrivate \
-            --jq '(.isPrivate | tostring) + " " + .description')" \
+    seen="$(seen)" \
         || die "GitHub would not show $owner/$name"
     [ "$seen" = "true $MARK" ] \
         || die "$owner/$name is not a private repository made by this script (it must be private and its description must read: $MARK)"
+}
+
+# The saved run must be a run on the sandbox on record, and on nothing else. The conductor acts on what the
+# saved run names, and the marker check above looked at what the sandbox record names.
+check_run() {
+    [ -f "$DIR/state/threads/$THREAD.json" ] || return 0
+    uv run --quiet --project "$ROOT" python - "$DIR/state/threads/$THREAD.json" "$owner" "$name" "$number" \
+        "$DIR/pipeline" <<'PY' || die "the saved run in $DIR/state is not a run on $owner/$name#$number alone, so nothing was done. To drop it: scripts/first-run restart"
+import json, os, sys
+path, owner, name, number, pipeline = sys.argv[1:]
+try:
+    meta = json.load(open(path))
+    ok = (meta.get("kind") == "live" and meta.get("owner") == owner and meta.get("repos") == [name]
+          and meta.get("prs") == [f"{name}#{number}"] and not meta.get("unattended")
+          and os.path.realpath(meta.get("pipeline_dir", "")) == os.path.realpath(pipeline))
+except (OSError, ValueError, AttributeError):
+    ok = False
+sys.exit(0 if ok else 1)
+PY
 }
 
 confirm() {   # confirm <word> <what happens>
@@ -86,7 +115,8 @@ confirm() {   # confirm <word> <what happens>
 
 cmd_setup() {
     local name="${1:-conductor-sandbox}" owner an ae base sha url number
-    [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || die "a repository name is letters, digits, dot, dash, underscore"
+    [[ "$name" =~ $NAME_RE ]] \
+        || die "name the sandbox with a lower-case letter first, then lower-case letters, digits, dot, dash, underscore"
     [ ! -e "$DIR/sandbox" ] || die "there is already a sandbox on record in $DIR. Finish it with: scripts/first-run teardown"
     an="$(git -C "$ROOT" config user.name || true)"
     ae="$(git -C "$ROOT" config user.email || true)"
@@ -94,14 +124,23 @@ cmd_setup() {
     [[ "$ae" == *@users.noreply.github.com ]] \
         || die "git's user.email is not a GitHub noreply address, and this script will not write another address into a commit"
     owner="$("$GH" api user --jq .login)" || die "gh is not signed in"
-    [[ "$owner" =~ ^[A-Za-z0-9-]+$ ]] || die "gh did not name the signed-in user"
+    [[ "$owner" =~ $OWNER_RE ]] || die "gh did not name the signed-in user"
+
+    ! seen >/dev/null 2>&1 \
+        || die "$owner/$name already exists. Pick another name: scripts/first-run setup NAME"
 
     confirm "$name" "This creates the PRIVATE repository $owner/$name on GitHub, with a README, a branch and one pull request."
 
-    "$GH" repo create "$owner/$name" --private --add-readme --description "$MARK" >/dev/null
-    # From here on there is a repository to clean up, so put it on record first.
-    mkdir -p "$DIR/pipeline/reviews" "$DIR/state"
-    printf '%s\n%s\n%s\n' "$owner" "$name" 0 > "$DIR/sandbox"
+    # The record goes down before the repository exists, so that there is never a repository with no record of it.
+    mkdir -p "$DIR/pipeline/reviews" "$DIR/state" && printf '%s\n%s\n%s\n' "$owner" "$name" 0 > "$DIR/sandbox" \
+        || die "could not write the record in $DIR, so nothing was created"
+    if ! "$GH" repo create "$owner/$name" --private --add-readme --description "$MARK" >/dev/null; then
+        if seen >/dev/null 2>&1; then
+            die "GitHub reported a failure creating $owner/$name, and the repository is there. Run: scripts/first-run teardown"
+        fi
+        rm -f -- "$DIR/sandbox"
+        die "GitHub did not create $owner/$name, and nothing was made"
+    fi
 
     base="$("$GH" api "repos/$owner/$name" --jq .default_branch)"
     sha=""
@@ -134,8 +173,10 @@ cmd_setup() {
 standing() {
     state=none kind="" qid="" what=""
     [ -f "$DIR/state/threads/$THREAD.json" ] || return 0
+    local logged
+    logged="$(conductor log "$THREAD" --json --state-dir "$DIR/state" 2>/dev/null)" || { state=unreadable; return 0; }
     { read -r state; read -r kind; read -r qid; read -r what; } < <(
-        conductor log "$THREAD" --json --state-dir "$DIR/state" | uv run --quiet --project "$ROOT" python -c '
+        printf '%s' "$logged" | uv run --quiet --project "$ROOT" python -c '
 import json, sys
 d = json.load(sys.stdin)
 q = d.get("question") or {}
@@ -147,7 +188,26 @@ else:
     what = "{}: {}".format(q.get("pr", ""), q.get("question", ""))
 for line in (d.get("state", "?"), q.get("kind", ""), d.get("question_id", ""), what):
     print(" ".join(str(line).split()) or "-")
-')
+') || state=unreadable
+    [ -n "$state" ] || state=unreadable
+}
+
+# What the saved run was started with, where the environment now asks for something else.
+changed() {
+    [ -f "$DIR/state/threads/$THREAD.json" ] || return 0
+    REVIEWER_CMD="${REVIEWER_CMD:-}" FIXER_CMD="${FIXER_CMD:-}" MODEL="${MODEL:-}" \
+        uv run --quiet --project "$ROOT" python - "$DIR/state/threads/$THREAD.json" <<'PY' || true
+import json, os, sys
+try:
+    meta = json.load(open(sys.argv[1]))
+except (OSError, ValueError):
+    sys.exit(0)
+for var, key in (("MODEL", "model"), ("REVIEWER_CMD", "reviewer_cmd"), ("FIXER_CMD", "fixer_cmd")):
+    want, has = os.environ.get(var, ""), str(meta.get(key) or "")
+    if want and want != has:
+        print(f"Note: {var} is read when a run starts. This run was started with {has or 'none'!s}, and it keeps that.")
+        print("      To start over with the new value: scripts/first-run restart, then go.")
+PY
 }
 
 # Where things stand and the exact next command. Reads only.
@@ -173,8 +233,17 @@ cmd_status() {
     case "$state" in
         none)
             say "Run:      the conductor has not run yet"
-            say "Next:  scripts/first-run plan       reads only: what it would do first"
-            say "       scripts/first-run go         acts: sends the reviewer, then stops before merging" ;;
+            if [ "$pr" = merged ] || [ "$pr" = closed ]; then
+                say "          and the pull request is already $pr, so there is nothing for it to do"
+                say "Next:  scripts/first-run teardown   deletes the repository and these records, after asking"
+            else
+                say "Next:  scripts/first-run plan       reads only: what it would do first"
+                say "       scripts/first-run go         acts: sends the reviewer, then stops before merging"
+            fi ;;
+        unreadable)
+            say "Run:      the saved run cannot be read: its files are empty or damaged"
+            say "Next:  scripts/first-run restart    forgets the saved run and keeps the repository, after asking"
+            say "       scripts/first-run teardown   deletes the repository and these records, after asking" ;;
         waiting)
             say "Run:      waiting for your answer: $what"
             say "          evidence:  scripts/first-run inbox"
@@ -193,7 +262,8 @@ cmd_status() {
             say "Run:      a conductor process is driving it right now" ;;
         stopped | unstarted)
             say "Run:      stopped part-way"
-            say "Next:  scripts/first-run go         carries it on from where it stopped" ;;
+            say "Next:  scripts/first-run go         carries it on from where it stopped, with what it was started with"
+            say "       scripts/first-run restart    forgets this run, so that go starts a new one" ;;
         *)
             say "Run:      ended ($state)"
             say "Next:  scripts/first-run log        what it decided and why"
@@ -207,9 +277,11 @@ cmd_plan() {
 }
 
 cmd_go() {
-    load; check_marked
+    load; check_marked; check_run
     local code=0
     standing
+    [ "$state" != unreadable ] || { cmd_status; die "the saved run cannot be read, so go did nothing"; }
+    changed
     if [ "$state" = none ]; then
         local workers=(--reviewer-cmd "${REVIEWER_CMD:-$(quoted "$SELF") _review}")
         [ -z "${FIXER_CMD:-}" ] || workers+=(--fixer-cmd "$FIXER_CMD")
@@ -232,13 +304,41 @@ cmd_log() { load; shown log "$THREAD" --state-dir "$DIR/state"; }
 cmd_answer() {   # cmd_answer approve|deny|hold|continue ID [note]
     load
     [ -n "${2:-}" ] || { cmd_status; die "name the question: scripts/first-run $1 ID"; }
-    case "$1" in approve | continue) check_marked ;; esac   # the two answers that let something happen
+    case "$1" in approve | continue) check_marked; check_run ;; esac   # the two answers that let something happen
     local note=() code=0
     [ -z "${3:-}" ] || note=(--note "$3")
     shown resume "$THREAD" --state-dir "$DIR/state" --question "$2" "--$1" ${note[@]+"${note[@]}"} || code=$?
     say
     cmd_status
     return "$code"
+}
+
+# Forget the saved run and keep the sandbox. The reviews already filed stay where they are.
+cmd_restart() {
+    load
+    [ -e "$DIR/state/threads/$THREAD.json" ] || die "there is no saved run to forget. Start one with: scripts/first-run go"
+    standing
+    [ "$state" != running ] || die "a conductor process is driving the run right now. Stop it first"
+    # A worker the run sent and never heard back from may still be working. Forgetting the run would forget it too.
+    local out
+    out="$(uv run --quiet --project "$ROOT" python - "$DIR/state/threads/$THREAD.world.json" <<'PY'
+import json, sys
+try:
+    left = json.load(open(sys.argv[1])).get("inflight") or {}
+except (OSError, ValueError):
+    left = {}
+for mark in left.values():
+    if isinstance(mark, dict) and "ended" not in mark and mark.get("pid"):
+        print(f"{mark.get('role', 'worker')} (process {mark['pid']})")
+PY
+    )" || true
+    [ -z "$out" ] || die "the run has a worker it never heard back from: $out. Run go first, which waits for it or accounts for it, or teardown"
+    confirm restart "This forgets the saved run in $DIR/state. The repository, its pull request and the reviews on file stay."
+    rm -rf -- "$DIR/state"
+    mkdir -p "$DIR/state"
+    say "Forgotten."
+    say
+    cmd_status
 }
 
 cmd_teardown() {
@@ -259,7 +359,8 @@ Or delete it on the web and then run: scripts/first-run teardown --local"
 # The stand-in reviewer. The conductor runs it with the pull request in the environment.
 cmd_review() {
     load
-    [ "${CONDUCTOR_REPO:-}" = "$owner/$name" ] && [ "${CONDUCTOR_NUMBER:-}" = "$number" ] \
+    local asked="${CONDUCTOR_REPO:-}" mine="$owner/$name"
+    [ "${asked,,}" = "${mine,,}" ] && [ "${CONDUCTOR_NUMBER:-}" = "$number" ] \
         || die "the stand-in reviewer only answers for $owner/$name#$number"
     cat <<EOF
 **Agent review (round ${CONDUCTOR_ROUND}): APPROVE**
@@ -285,15 +386,19 @@ EOF
 }
 
 case "${1:-}" in
-    setup) shift; cmd_setup "$@" ;;
-    plan) cmd_plan ;;
-    go) cmd_go ;;
-    inbox) cmd_inbox ;;
-    approve | deny | hold | continue) cmd_answer "$@" ;;
-    log) cmd_log ;;
-    teardown) shift; cmd_teardown "$@" ;;
+    setup) [ "$#" -le 2 ] || { usage >&2; exit 2; }; shift; cmd_setup "$@" ;;
+    plan) bare "$@"; cmd_plan ;;
+    go) bare "$@"; cmd_go ;;
+    inbox) bare "$@"; cmd_inbox ;;
+    approve | deny | hold | continue) [ "$#" -le 3 ] || { usage >&2; exit 2; }; cmd_answer "$@" ;;
+    log) bare "$@"; cmd_log ;;
+    restart) bare "$@"; cmd_restart ;;
+    teardown)
+        [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && [ "$2" = --local ]; } || { usage >&2; exit 2; }
+        shift; cmd_teardown "$@" ;;
     _review) cmd_review ;;
-    "" | status) cmd_status ;;
+    "") cmd_status ;;
+    status) bare "$@"; cmd_status ;;
     -h | --help | help) usage ;;
     *) usage >&2; exit 2 ;;
 esac

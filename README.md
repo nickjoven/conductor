@@ -172,7 +172,7 @@ order: cedar#39 elm#2 atlas#1
 
 ```sh
 uv sync --extra mcp
-uv run pytest                                   # 544 tests, no model calls, no network (6 skip without the mcp extra)
+uv run pytest                                   # 606 tests, no model calls, no network (6 skip without the mcp extra)
 
 uv run conductor scenarios                      # what the simulated pipelines test
 uv run conductor sim overclaim                  # scripted rules as the conductor
@@ -408,8 +408,9 @@ Defaults that keep a first run safe:
   id and start time are added before its command is let run: the worker's
   shell waits for the conductor to write them down, and gives up if the
   conductor has gone. So a record with no process id is a command that
-  never ran. When the command ends, its exit code and what it printed go
-  into the record before anything is done with them. The record goes in
+  never ran. When the command ends, its exit code and what it had printed
+  go into the record at once: before the conductor waits for any output
+  still on its way, and before anything is done with them. The record goes in
   the write that keeps the worker's result. Otherwise it goes only when
   there is nothing of the worker's left to account for: it ran to its end
   and failed, it could not be started, or its review could not be filed.
@@ -421,16 +422,20 @@ Defaults that keep a first run safe:
     `conductor resume <thread>` sends that worker again. That is the owner
     continuing in the knowledge that it failed.
   - *The command ended and the conductor stopped before keeping the result*
-    (GitHub did not answer, or the conductor died just then). The resumed
-    run takes up what the worker printed. It does not run it again, and a
-    fixer that said it was blocked is still blocked.
+    (GitHub did not answer, or the conductor died or was interrupted just
+    then). The resumed run takes up what the worker printed. It does not
+    run it again, and a fixer that said it was blocked is still blocked.
+    What is left is the instant between the command ending and that write:
+    a conductor killed inside it comes back to a worker that reads as cut
+    off (below).
   - *The worker was cut off*: it ran past `--worker-timeout`, it was killed
     by a signal (an exit code above 128 reads the same), the conductor was
     interrupted (Ctrl-C), or the conductor died. On a timeout, an interrupt
-    or the worker's shell being killed, the conductor kills the worker's
-    whole process group. If the conductor died, the resumed run refuses to
-    go on while the recorded process, or anything left in its process
-    group, is still running (the start time tells the process from a later
+    or the worker's shell being killed, the conductor kills everything in
+    the worker's process group and in its session. If the conductor died,
+    the resumed run refuses to go on while the recorded process, or
+    anything left in its process group or its session, is still running
+    (the start time tells the process from a later
     one that got the same id). Then a reviewer is sent again, since a
     review changes nothing. A fixer is not sent again for that dispatch:
     the run is told the fixer was cut off, with the head before and now,
@@ -446,7 +451,10 @@ Defaults that keep a first run safe:
   it.** Should a run come back without a decision it had acted on (its
   checkpoints put back from a copy, say), the earlier fixer's record is
   found by pull request: the run waits while that fixer runs, and then
-  reports what is known of it in place of sending one more.
+  reports what is known of it in place of sending one more. Only a fix
+  decision does that. A review asked for in between runs and leaves the
+  record, because a review has no way to carry a fixer's hand-back or its
+  "blocked" to whoever decides next.
 
 A live run reads the reviews already on file when it starts. It pauses at
 owner questions like any other run: `conductor inbox`, then `conductor
@@ -454,8 +462,10 @@ resume`.
 
 **This mode's tests run against a stand-in for `gh`**
 (`tests/fakes/gh`, which plays the forge from a JSON file and records every
-call). Against GitHub it has run once, on the sandbox described next, as
-far as the pause before the merge. It has not merged a real pull request.
+call). Against GitHub it has run once, on the sandbox described next. The
+owner took that run through the merge and the teardown: one pull request
+of one line, merged on the owner's answer. The script as it stood then is
+not the script as it stands now (see the end of the next section).
 
 ### A first run, on a throwaway repository
 
@@ -471,6 +481,7 @@ scripts/first-run go           # --execute: sends the reviewer, stops at the mer
 scripts/first-run inbox        # the question and its evidence
 scripts/first-run approve ID   # merges; `deny ID` does not
 scripts/first-run log
+scripts/first-run restart      # forgets the saved run and keeps the repo, so that go starts a new one
 scripts/first-run teardown     # deletes the repo and the local records, after you type its name
 ```
 
@@ -478,7 +489,8 @@ Run with no step, it says what exists, how the run stands, and the next
 command to type with the question's id filled in. Every step that moves the
 run ends with the same lines. `go` starts the run, or carries on one that
 stopped part-way, and leaves an open question alone. A "hold or continue?"
-question is answered with `hold ID` or `continue ID`.
+question is answered with `hold ID` or `continue ID`. A step given more
+words than it takes (`go --help`) does nothing and prints the list.
 
 The script keeps the run's state in its own directory, so the conductor's
 own hints (`conductor resume first-run ...`) would look in the default
@@ -491,25 +503,49 @@ repository holding a README, a branch `first-run` with one commit adding
 (`~/.local/state/conductor-first-run` unless `CONDUCTOR_FIRST_RUN_DIR` says
 otherwise) with a ledger, the reviews the run files, and the saved run.
 `approve` and `teardown` are the only other steps that change GitHub. The
-repository carries a marker in its description. Every step that acts first
-checks that the repository on record is private and carries the marker, so
-the script cannot be pointed at a repository it did not make. It never
-passes `--unattended-merges`. The commit it writes is signed with git's
-`user.email`, and it stops unless that is a GitHub noreply address.
+sandbox's name is a lower-case letter and then lower-case letters, digits,
+dot, dash or underscore, which is what the conductor can name, and `setup`
+refuses a name that is already a repository. The record of the sandbox is
+written before the repository is asked for, so a `setup` that stops
+part-way leaves something `teardown` can clean up.
+
+The repository carries a marker in its description. Every step that acts
+first checks two things: that the repository on record is private and
+carries the marker, and that the saved run is a run on that repository and
+that one pull request, with no unattended merges. The first check alone
+left a gap, because the conductor acts on what the saved run names. With
+both, a hand-edited record cannot point the script at a repository it did
+not make. It never passes `--unattended-merges`.
+
+The commit the script writes is signed with git's `user.email`, and it
+stops unless that is a GitHub noreply address. Two commits are not the
+script's: the README commit GitHub writes when it makes the repository,
+and the merge commit. GitHub signs those with the account's own
+commit-email setting, which the script does not read. The repository is
+private and is deleted at the end, so those addresses go nowhere, but
+"keep my email addresses private" in the account's settings is what
+governs them.
 
 The reviewer it sends by default is a stand-in that reads nothing and
 approves, and answers only for the sandbox pull request. That makes the run
 a test of the plumbing: `gh`, the journal, the gated worker, the pause and
 the pinned merge. `REVIEWER_CMD`, `FIXER_CMD` and `MODEL=claude-cli:opus`
 put real workers and a real model in. `MODEL` defaults to the scripted
-reference decider, which costs nothing.
+reference decider, which costs nothing. All three are read when a run
+starts and kept by it: a later `go` carries the same run on with the same
+commands, and says so if the environment now asks for something else.
+`restart` forgets the saved run, after asking, so that the next `go` reads
+them again. It refuses while the run has a worker it never heard back
+from.
 
 The script is tested end to end against a stand-in forge
 (`tests/fakes/gh_sandbox`, in `tests/test_first_run.py`). Against GitHub,
-`setup` and `go` have been run once by the owner and did what is described
-here: the repository, the pull request, the review on file and the pause at
-the merge question. `approve` and `teardown` have not yet been run against
-GitHub.
+the owner has run it once from `setup` to `teardown`: the repository, the
+pull request, the review on file, the pause at the merge question, the
+merge on `approve`, and the repository gone afterwards. That run was of
+the script before the eleventh review. What that review changed in it
+(the name rule, the order of record and repository in `setup`, the check
+of the saved run, `restart`) has run only against the stand-in.
 
 ## Results
 
@@ -571,7 +607,7 @@ whether it does. The scripted rows reproduce on the current code.
 
 ### What review found
 
-This code went through nine independent reviews by fresh agents that had
+This code went through eleven independent reviews by fresh agents that had
 not seen it, and each one asked for changes.
 
 - The first three each got an unsound merge past the guards through the code
@@ -629,6 +665,23 @@ not seen it, and each one asked for changes.
   failed about once in a hundred runs through a race in the code it
   tested, and eight sentences in this file that said more than the code
   did. Of its 27 mutants four survived.
+- The eleventh checked the fixes for the tenth and read `scripts/first-run`
+  for the first time. The tenth round's main fixes held: a conductor killed
+  while a fixer was out, and two runs started at once under one name. It
+  found the "blocked" still lost in a window the fix had left: the exit
+  code was written down only after waiting up to four seconds for output,
+  so a conductor killed just after a fixer ended, with something the fixer
+  had started still holding its output, came back to a cut-off fixer and
+  sent another. A worker's child that had left the process group and kept
+  the session outlived a stop, and without /proc was not seen. In the
+  script it found the marker check and the action reading two different
+  records, so an edited saved run sent an approved merge to another
+  owner's repository; names `setup` accepted and nothing after it could
+  use; a typo in a worker command that could not be put right short of
+  tearing down; status dying on a saved run it could not read; a
+  repository created before the record of it; and `go --help` running the
+  live step. Four sentences in this file were false. Of its 53 mutants
+  eleven survived for want of a test.
 
 Every reviewer input that broke an earlier version is a test. Since the
 eighth round each fix is also removed in a scratch copy to check that a
@@ -638,18 +691,25 @@ is gone, one is now marked as tidiness), one was the check that a process
 which has ended and not been collected is not running, which has a test
 now, and one is a tuning number, how long a driver waits for the lock,
 which no test pins. The test that two looks at a process cannot disagree
-is a race run eighty times, not a proof.
+is a race run eighty times, not a proof. For the eleventh round's fixes
+there were 47 removals. 44 were caught, and three passed until a test was
+written for each: reading what is already in the pipe before a worker's
+outcome is recorded, `go` on a run whose checkpoints cannot be read, and a
+sandbox record with no final line end. The eleventh reviewer's eleven
+survivors each have a test now. One finding was answered by keeping the
+behaviour and saying so: a stray fixer's record outlives a review and is
+cleared by the next fix decision.
 
 What changed across the rounds is where the holes were. The first three
 broke the core idea. The next three held the core under fuzzing and needed
 an input at the edge of a parser: a zero-padded number, words in another
 script, a head line inside a table. The seventh to the tenth found their
 holes in new code around the graph, not in the graph, and each in less of
-it: by the ninth and tenth, only in what happens to a worker when something
-dies. The fixes for the tenth have not been through an eleventh, and on
-this record an eleventh would be expected to find something there.
-`scripts/first-run` has been read by nobody but its author. Live runs have
-only ever been run against a stand-in for `gh`.
+it: by the ninth to the eleventh, only in what happens to a worker when
+something dies, and in the script around the conductor, which the eleventh
+was the first to read. The fixes for the eleventh have not been through a
+twelfth, and on this record a twelfth would be expected to find something
+there. Against GitHub the conductor has made one run, on the sandbox.
 
 ## How a run is judged
 
@@ -679,10 +739,11 @@ is counted separately from a match.
 
 ## Limits
 
-- **Live runs are all but untested against GitHub.** `run --execute` has
-  merged pull requests on a stand-in `gh` and nowhere else. On GitHub it
-  has read one pull request, sent one stand-in reviewer and stopped at the
-  merge question. The worker commands are
+- **Live runs are all but untested against GitHub.** On GitHub
+  `run --execute` has made one run: it read one pull request of one line in
+  a throwaway repository, sent one stand-in reviewer, stopped at the merge
+  question and merged on the owner's answer. No real reviewer, no fixer and
+  no real model has been part of a run on GitHub. The worker commands are
   yours to supply: this repo ships none, and the reviewers and fixers in the
   scenarios are scripted. A merge queue, or a required check GitHub is still
   waiting on, shows up as a refused merge the conductor may propose again
@@ -705,11 +766,11 @@ is counted separately from a match.
   now, and the model decides what comes next. With the head unchanged the
   scripted rules send a new fixer, up to the round limit. Nothing merges
   without a review of the head as it then is.
-- **Stopping a worker means stopping its process group on this machine.** A
-  worker that leaves both the group and the session it was started in, or
-  that only starts work somewhere else (a remote agent), is not stopped by
-  the time limit or by Ctrl-C, and the check that it is gone before the run
-  goes on does not see it.
+- **Stopping a worker means stopping its process group and its session on
+  this machine.** A worker that leaves both, or that only starts work
+  somewhere else (a remote agent), is not stopped by the time limit or by
+  Ctrl-C, and the check that it is gone before the run goes on does not
+  see it.
 - **A worker that returns while something it started is still running in the
   background is taken as finished.** The conductor waits for the command's
   own shell, then up to two seconds for output still on its way. It does
@@ -717,6 +778,13 @@ is counted separately from a match.
   later is not read. A fixer that hands its work to a background process
   and returns has, as far as the conductor can tell, finished, and the
   next step runs beside that work.
+- **A worker's outcome is safe once it is written, and it is written a
+  moment after the worker ends.** A conductor killed in that moment (after
+  the command ended, before the write) comes back to a record with no
+  outcome. A reviewer is then sent again. A fixer is taken as cut off: its
+  hand-back and a "blocked" are lost, no fixer is sent for that decision,
+  and the model decides again from what GitHub shows. The moment is the
+  time to read what is already in the pipe and write one file.
 - **Whether a worker was killed is read from its exit code.** A code above
   128 is taken as a death by signal, also when the command chose that code
   itself. The other way round, a wrapper that turns a signal death into a

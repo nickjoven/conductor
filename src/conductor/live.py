@@ -50,14 +50,15 @@ command ends, what it printed and its exit code are added to that record
 before anything is done with them. The record is removed only in the write
 that keeps the worker's result, or when there is nothing of the worker's to
 account for: it ran to its end and failed, or never started, or its review
-could not be filed. A worker gets a process group of its own, and a time
-limit, an interrupt or the worker's own shell being killed stops the group.
+could not be filed. A worker gets a process group and a session of its own,
+and a time limit, an interrupt or the worker's own shell being killed stops
+everything still in either.
 
 A dispatch that was cut off, by the time limit, by an interrupt, by a signal
 or by the conductor dying, keeps its record, and when the run is continued:
 
-- while that worker or anything left in its process group is still running,
-  the run refuses to go on;
+- while that worker or anything left in its process group or its session is
+  still running, the run refuses to go on;
 - a worker that had ended, with its output on record, is not run again: the
   run takes up what it printed;
 - a reviewer is sent again (a review changes nothing);
@@ -77,6 +78,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import signal
 import subprocess
 import threading
@@ -107,7 +109,9 @@ class NotStarted(RuntimeError):
 # The worker's shell waits for one line from the conductor before it runs the command, and gives up if the
 # conductor goes away first. So a command never starts running before the journal names its process.
 GATE = 'IFS= read -r _ || exit 125; exec </dev/null; exec /bin/sh -c "$1"'
-DRAIN = 2.0  # seconds to wait for the output of a command that has ended, if something it left running holds the pipe
+DRAIN = 2.0  # seconds, for both pipes together, to wait for the output of a command that has ended, if something it
+# left running holds a pipe
+CAUGHT_UP = 0.5  # seconds at most to read what was already in a pipe when its command ended
 
 
 def cut_off(code: int) -> bool:
@@ -124,37 +128,76 @@ class _Pipe(threading.Thread):
 
     def __init__(self, fh: Any):
         super().__init__(daemon=True)
-        self.fh, self.chunks = fh, []
+        self.fh, self.chunks, self.lock = fh, [], threading.Lock()
         self.start()
+
+    def _waiting(self) -> "select.poll":
+        """Something to ask whether the pipe has anything to read. One per
+        thread: a poll object cannot be asked from two at once."""
+        poller = select.poll()
+        poller.register(self.fh.fileno(), select.POLLIN)
+        return poller
 
     def run(self) -> None:
         try:
-            while chunk := os.read(self.fh.fileno(), 65536):
-                self.chunks.append(chunk)
+            pipe = self._waiting()
+            while True:
+                pipe.poll()  # waits outside the lock; the read under it finds something there and returns
+                with self.lock:
+                    chunk = os.read(self.fh.fileno(), 65536)
+                    if not chunk:
+                        return
+                    self.chunks.append(chunk)
         except (OSError, ValueError):
             pass
 
-    def text(self, wait: float) -> str:
-        self.join(wait)
+    def so_far(self) -> str:
+        """What has been printed up to now. Whatever is already in the pipe
+        is read first, so right after a command ends this is everything the
+        command itself printed, without waiting for the pipe to close."""
+        until = time.monotonic() + CAUGHT_UP
+        try:
+            pipe = self._waiting()
+            while self.is_alive() and time.monotonic() < until:
+                with self.lock:  # held: nothing is between the pipe and `chunks` while it is looked at
+                    if not pipe.poll(0):
+                        break
+                time.sleep(0.002)
+        except (OSError, ValueError):
+            pass
+        return self._text()
+
+    def text(self, until: float) -> str:
+        """Everything, waiting for the pipe to close but not past `until`."""
+        self.join(max(0.0, until - time.monotonic()))
         if not self.is_alive():
             self.fh.close()
-        text = b"".join(list(self.chunks)).decode("utf-8", errors="replace")
+        return self._text()
+
+    def _text(self) -> str:
+        with self.lock:
+            text = b"".join(self.chunks).decode("utf-8", errors="replace")
         return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def run_worker(command: str, env: dict[str, str], timeout: float,
-               started: Callable[[int], None] | None = None) -> tuple[int, str, str]:
+               started: Callable[[int], None] | None = None,
+               ended: Callable[[int, str, str], None] | None = None) -> tuple[int, str, str]:
     """Run one worker command through the shell. (exit code, stdout, stderr).
 
     `started` is told the process id before the command is let run: the
     process exists and waits until `started` has returned. If the conductor
     dies in between, the command never runs. The worker gets a process group
-    of its own. If this call ends any other way than by the command
-    finishing (the time limit, Ctrl-C), or the command's shell was killed,
-    the whole group is stopped, so nothing is left working with nobody
-    watching. A command that finished is finished: what it left running in
-    the background is not waited for, and its output is whatever had been
-    printed shortly after the command ended."""
+    and a session of its own. If this call ends any other way than by the
+    command finishing (the time limit, Ctrl-C), or the command's shell was
+    killed, everything in that group and that session is stopped, so nothing
+    is left working with nobody watching.
+
+    `ended` is told the exit code and what the command had printed as soon
+    as the command ends, before any waiting for output still on its way. A
+    command that finished is finished: what it left running in the
+    background is not waited for, and the output returned is whatever had
+    been printed shortly after the command ended."""
     role = env.get("CONDUCTOR_ROLE", "worker")
     try:
         proc = subprocess.Popen(["/bin/sh", "-c", GATE, "conductor-worker", command], env={**os.environ, **env},
@@ -178,15 +221,29 @@ def run_worker(command: str, env: dict[str, str], timeout: float,
         raise
     if cut_off(code):
         _stop(proc)  # its shell was killed: what the shell had started must not go on working unwatched
-    return code, out.text(DRAIN), err.text(DRAIN)
+    if ended:
+        ended(code, out.so_far(), err.so_far())
+    until = time.monotonic() + DRAIN
+    return code, out.text(until), err.text(until)
 
 
 def _stop(proc: "subprocess.Popen[bytes]") -> None:
-    """Kill a worker and everything it started in its process group."""
+    """Kill a worker and everything it started that is still in its process
+    group or its session."""
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         pass
+    for _ in range(5):  # what moved to a group of its own (a shell's job control does that) but kept the session
+        left = left_in_group(proc.pid)
+        if not left:
+            break
+        for pid in left:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        time.sleep(0.02)
     try:
         if proc.stdin:  # only tidiness: the kill above already ended a shell still waiting at the gate
             proc.stdin.close()
@@ -250,14 +307,25 @@ def left_in_group(pgid: int) -> list[int]:
         return found
     for line in _ps("-A", "-o", "pid=,pgid=,stat=").splitlines():
         parts = line.split()
-        if len(parts) == 3 and parts[1] == str(pgid) and parts[0] != str(pgid) and not parts[2].startswith("Z"):
+        if len(parts) != 3 or not parts[0].isdigit() or parts[0] == str(pgid) or parts[2].startswith("Z"):
+            continue
+        if parts[1] == str(pgid) or _session(int(parts[0])) == pgid:
             found.append(int(parts[0]))
     return found
 
 
+def _session(pid: int) -> int:
+    """The session a process is in, or 0 if the system will not say."""
+    try:
+        return os.getsid(pid)
+    except OSError:
+        return 0
+
+
 def alive(pid: int, was_born: str = "") -> bool:
     """Whether the worker recorded under this process id is still running:
-    its shell, or anything left in the process group the shell led.
+    its shell, or anything left in the process group or the session the
+    shell led.
 
     With the start time that was recorded for it, a different process that
     has since been given the same number does not count. A process id is not
@@ -484,7 +552,7 @@ class LiveWorld(GhWorld):
             return
         raise RuntimeError(
             f"the {mark['role']} sent to {mark['pr']} is still running (process {pid}, or something it started in "
-            "its process group); wait for it to finish, then continue the run"
+            "its process group or session); wait for it to finish, then continue the run"
             + ("" if mark.get("born") else f". If process {pid} is not that worker, set that entry's `pid` to 0 "
                                            f"under `inflight` in {self.journal}, and the run will take the "
                                            "worker as cut off"))
@@ -498,7 +566,10 @@ class LiveWorld(GhWorld):
         op for the same pull request means the run came back without that
         decision: its checkpoint was lost or put back. A reviewer so left
         changed nothing and its record is dropped. A fixer's is for `fix` to
-        answer for."""
+        answer for, and only `fix`: a review in between does not clear it,
+        because a review cannot carry the fixer's hand-back or its BLOCKED
+        to the decider. The next fix decision for the pull request reports
+        it, sends nothing, and clears it."""
         others = sorted(((o, m) for o, m in self.inflight.items() if o != op and m.get("pr") == key),
                         key=lambda om: om[1].get("at", 0))
         for _, mark in others:
@@ -519,9 +590,10 @@ class LiveWorld(GhWorld):
         Ctrl-C, the conductor dying, or the worker being killed by a signal.
 
         What the worker printed and how it exited go into the record as soon
-        as it ends. If the conductor stops between then and the result being
-        kept (the forge not answering, a crash), the next call for this op
-        takes that up and runs nothing."""
+        as it ends, before any waiting for output that something it left
+        running may still send. If the conductor stops between then and the
+        result being kept (the forge not answering, a crash, Ctrl-C), the
+        next call for this op takes that up and runs nothing."""
         prior = self.inflight.get(op)
         if prior and "ended" in prior:
             return prior["ended"]["code"], prior["ended"]["out"], prior["ended"]["err"]
@@ -532,16 +604,21 @@ class LiveWorld(GhWorld):
         def started(pid: int) -> None:
             mark.update(pid=pid, born=born(pid))
             self._save()
+
+        def ended(code: int, out: str, err: str) -> None:
+            said = {"code": code, "out": out, "err": err[-2000:]}
+            if not cut_off(code) and mark.get("ended") != said:
+                mark["ended"] = said
+                self._save()
         try:
-            code, out, err = self.worker(command, env, self.worker_timeout, started)
+            code, out, err = self.worker(command, env, self.worker_timeout, started, ended)
         except NotStarted:
             self._reported(op)
             raise
         if cut_off(code):
             raise RuntimeError(f"the {role} command for {key} ended with exit code {code}, which is a command "
                                "killed by a signal. What it did before that is not known")
-        mark["ended"] = {"code": code, "out": out, "err": err[-2000:]}
-        self._save()
+        ended(code, out, err)  # with whatever came after the first telling
         return code, out, err
 
     def _reported(self, op: str) -> None:
@@ -606,6 +683,14 @@ class LiveWorld(GhWorld):
                 fh.flush()
                 os.fsync(fh.fileno())  # on disk before it is the journal: the record must outlive a power cut
             tmp.replace(self.journal)
+            try:  # and the rename itself
+                fd = os.open(self.journal.parent, os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
 
 
 def keys_in(repos: list[str], only: list[str]) -> list[str]:

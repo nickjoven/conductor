@@ -66,7 +66,7 @@ def test_a_dispatch_is_on_record_before_there_is_a_process(rig):
     r = rig({"atlas#3": {}})
     seen = {}
 
-    def worker(command, env, timeout, started):
+    def worker(command, env, timeout, started, ended=None):
         seen["before"] = journal(r)["inflight"]["4:c"]
         started(4242)
         seen["after"] = journal(r)["inflight"]["4:c"]

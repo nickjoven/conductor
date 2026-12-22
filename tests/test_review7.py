@@ -162,7 +162,7 @@ def test_a_dispatch_is_journalled_as_out_while_the_worker_runs(rig):
     r = rig({"atlas#3": {}})
     seen = {}
 
-    def worker(command, env, timeout, started):
+    def worker(command, env, timeout, started, ended=None):
         started(4242)
         seen.update(json.loads((r.tmp / "journal.json").read_text())["inflight"])
         return 0, "New head. Fixed: nothing.", ""

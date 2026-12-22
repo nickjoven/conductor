@@ -92,7 +92,8 @@ def test_setup_will_not_write_another_address_into_a_commit(tmp_path):
 def test_setup_creates_nothing_until_the_name_is_typed(box, typed):
     done = box.run("setup", typed=typed)
     assert done.returncode == 1 and "not confirmed" in done.stderr
-    assert box.calls("repo") == [] and "repos" not in box.forge() and not box.dir.exists()
+    assert box.calls("repo", "create") == [] and not box.forge().get("repos") and not box.dir.exists()
+    assert all(call[:2] == ["repo", "view"] or call[:2] == ["api", "user"] for call in box.forge().get("calls", []))
 
 
 def test_a_second_setup_is_refused_while_a_sandbox_is_on_record(box):
@@ -322,3 +323,241 @@ def test_continue_is_checked_against_the_marker_like_approve(box, tmp_path):
     box.edit(lambda state: state["repos"]["octo/conductor-sandbox"].update(description="A real project"))
     refused = box.run("continue", qid)
     assert refused.returncode == 1 and "not a private repository made by this script" in refused.stderr
+
+
+# --- what an eleventh review found ---------------------------------------------------
+
+def run_meta(box) -> Path:
+    return box.dir / "state" / "threads" / "first-run.json"
+
+
+@pytest.mark.parametrize("name", ["2026-sandbox", "_sandbox", "Conductor-Sandbox", ".hidden", "a b"])
+def test_setup_refuses_a_name_the_conductor_could_not_use_before_anything_exists(box, name):
+    """These were accepted, the repository was made, and then every `go`
+    failed: the conductor wants a leading letter and writes names in lower
+    case."""
+    done = box.run("setup", name, typed=f"{name}\n")
+    assert done.returncode == 1 and "lower-case letter first" in done.stderr
+    assert box.forge().get("calls", []) == [] and not box.dir.exists()
+
+
+def test_setup_leaves_a_repository_that_is_already_there_alone(box):
+    box.edit(lambda state: state.update(repos={"octo/conductor-sandbox": {
+        "private": True, "description": "Real work", "branches": {}, "emails": []}}))
+    done = box.run("setup", typed="conductor-sandbox\n")
+    assert done.returncode == 1 and "already exists" in done.stderr
+    assert box.calls("repo", "create") == [] and not (box.dir / "sandbox").exists()
+
+
+def test_setup_creates_nothing_when_it_cannot_keep_a_record(box, tmp_path):
+    """The repository used to be made first. With nowhere to write the
+    record it was left on GitHub with nothing here knowing of it."""
+    (tmp_path / "file").write_text("")
+    done = box.run("setup", typed="conductor-sandbox\n", CONDUCTOR_FIRST_RUN_DIR=str(tmp_path / "file" / "records"))
+    assert done.returncode == 1
+    assert box.calls("repo", "create") == [] and not box.forge().get("repos")
+
+
+def test_a_create_that_fails_leaves_no_record_of_a_repository_that_is_not_there(box):
+    box.edit(lambda state: state.update(fail=[["repo", "create"]]))
+    done = box.run("setup", typed="conductor-sandbox\n")
+    assert done.returncode == 1 and "nothing was made" in done.stderr
+    assert not (box.dir / "sandbox").exists() and "Nothing is set up yet" in box.run().stdout
+
+
+def test_a_create_that_fails_after_making_the_repository_keeps_the_record_for_teardown(box):
+    box.edit(lambda state: state.update(create_fails_late=True))
+    done = box.run("setup", typed="conductor-sandbox\n")
+    assert done.returncode == 1 and "scripts/first-run teardown" in done.stderr
+    assert (box.dir / "sandbox").read_text() == "octo\nconductor-sandbox\n0\n"
+    assert "Setup did not finish" in box.run().stdout
+    assert box.run("teardown", typed="conductor-sandbox\n").returncode == 0
+    assert box.forge()["repos"] == {} and not box.dir.exists()
+
+
+@pytest.mark.parametrize("call", [["api", "repos/octo/conductor-sandbox/git/refs"], ["pr", "create"]])
+def test_a_setup_that_stops_part_way_is_on_record_and_teardown_cleans_it_up(box, call):
+    box.edit(lambda state: state.update(fail=[call]))
+    assert box.run("setup", typed="conductor-sandbox\n").returncode != 0
+    assert (box.dir / "sandbox").read_text() == "octo\nconductor-sandbox\n0\n"  # written by setup, before the failure
+    out = box.run().stdout
+    assert "Setup did not finish" in out and "scripts/first-run teardown" in out
+    assert box.run("go").returncode != 0 and not list((box.dir / "pipeline" / "reviews").iterdir())
+    assert box.run("teardown", typed="conductor-sandbox\n").returncode == 0
+    assert box.forge()["repos"] == {}
+
+
+@pytest.mark.parametrize("record", ["-x\nconductor-sandbox\n1\n", "octo\n../real\n1\n", "octo\nconductor-sandbox\n1x\n",
+                                    "octo\nConductor-Sandbox\n1\n", "octo\n"])
+def test_a_record_that_does_not_read_as_owner_repo_number_stops_every_step(box, record):
+    made(box)
+    (box.dir / "sandbox").write_text(record)
+    for step in (("plan",), ("go",), ("inbox",), ("approve", "deadbeef"), ("teardown",), ("teardown", "--local"), ()):
+        done = box.run(*step, typed="conductor-sandbox\n")
+        assert done.returncode == 1 and "does not read as owner, repo, number" in done.stderr, step
+    assert box.calls("pr", "merge") == [] and box.calls("repo", "delete") == []
+
+
+@pytest.mark.parametrize("step", [("go", "--help"), ("go", "now"), ("plan", "-h"), ("inbox", "x"), ("log", "x"),
+                                  ("status", "x"), ("restart", "x"), ("teardown", "--loca"),
+                                  ("teardown", "--local", "x"), ("setup", "a", "b"), ("approve", "id", "note", "x")])
+def test_a_step_given_more_than_it_takes_does_nothing(box, step):
+    """`go --help` used to run the live step."""
+    made(box)
+    before = box.forge()["calls"]
+    done = box.run(*step, typed="conductor-sandbox\n")
+    assert done.returncode == 2 and "scripts/first-run setup [name]" in done.stderr
+    assert box.forge()["calls"] == before and not list((box.dir / "pipeline" / "reviews").iterdir())
+
+
+def test_the_run_is_scoped_to_the_one_pull_request(box):
+    made(box)
+    box.edit(lambda state: state["prs"].update({"octo/conductor-sandbox#2": {
+        "state": "OPEN", "head": "c" * 40, "branch": "other", "checks": "NONE", "title": "not the script's"}}))
+    assert box.run("go").returncode == 0
+    meta = json.loads(run_meta(box).read_text())
+    assert meta["prs"] == ["conductor-sandbox#1"] and meta["repos"] == ["conductor-sandbox"]
+    assert meta["unattended"] is False
+    assert [p.name for p in (box.dir / "pipeline" / "reviews").iterdir()] == ["conductor-sandbox-1-r1.md"]
+
+
+@pytest.mark.parametrize("change", [
+    lambda meta: meta.update(owner="victim"),
+    lambda meta: meta.update(repos=["conductor-sandbox", "real"]),
+    lambda meta: meta.update(prs=[]),
+    lambda meta: meta.update(prs=["conductor-sandbox#1", "conductor-sandbox#2"]),
+    lambda meta: meta.update(unattended=True),
+    lambda meta: meta.update(pipeline_dir="/nowhere"),
+])
+def test_a_saved_run_that_is_not_a_run_on_the_sandbox_is_not_acted_on(box, change):
+    """The marker check read the sandbox record and the conductor acted on
+    what the saved run named. With the saved run's owner changed, `approve`
+    passed the check and sent the merge to the other owner's repository."""
+    made(box)
+    box.run("go")
+    qid = box.question()
+    head = box.forge()["prs"]["octo/conductor-sandbox#1"]["head"]
+    box.edit(lambda state: state["repos"].update({"victim/conductor-sandbox": {
+        "private": True, "description": MARK, "branches": {}, "emails": []}}))
+    box.edit(lambda state: state["prs"].update({"victim/conductor-sandbox#1": {
+        "state": "OPEN", "head": head, "branch": "first-run", "checks": "NONE", "title": "theirs"}}))
+    meta = json.loads(run_meta(box).read_text())
+    change(meta)
+    run_meta(box).write_text(json.dumps(meta))
+    for step in (("approve", qid), ("continue", qid), ("go",)):
+        done = box.run(*step)
+        assert done.returncode == 1 and "is not a run on octo/conductor-sandbox#1 alone" in done.stderr, step
+    assert box.calls("pr", "merge") == []
+    assert box.forge()["prs"]["victim/conductor-sandbox#1"]["state"] == "OPEN"
+
+
+def test_a_worker_command_is_read_when_a_run_starts_and_restart_starts_another(box, tmp_path):
+    """A typo in REVIEWER_CMD on the first `go` could not be put right:
+    every later `go` carried the same run on with the same command, and said
+    only "Next: go"."""
+    made(box)
+    first = box.run("go", REVIEWER_CMD="no-such-reviewer-command")
+    assert first.returncode != 0 and "scripts/first-run restart" in first.stdout
+    again = box.run("go")
+    assert again.returncode != 0 and "Note:" not in again.stdout  # nothing asked for that the run does not have
+    stand_in = f"'{SCRIPT}' _review"
+    told = box.run("go", REVIEWER_CMD=stand_in, MODEL="naive")
+    assert told.returncode != 0
+    assert "Note: REVIEWER_CMD is read when a run starts. This run was started with no-such-reviewer-command" \
+        in told.stdout
+    assert "Note: MODEL is read when a run starts. This run was started with reference" in told.stdout
+    assert "scripts/first-run restart, then go" in told.stdout
+
+    assert box.run("restart", typed="no\n").returncode == 1 and run_meta(box).exists()
+    gone = box.run("restart", typed="restart\n")
+    assert gone.returncode == 0 and not run_meta(box).exists(), gone.stderr
+    assert "the conductor has not run yet" in gone.stdout
+    assert (box.dir / "sandbox").exists() and "octo/conductor-sandbox" in box.forge()["repos"]
+    assert box.calls("repo", "delete") == []
+    fresh = box.run("go", REVIEWER_CMD=stand_in)
+    assert fresh.returncode == 0 and f"scripts/first-run approve {box.question()}" in fresh.stdout
+
+
+def test_restart_needs_a_saved_run_and_leaves_one_with_a_worker_still_out(box):
+    made(box)
+    none = box.run("restart", typed="restart\n")
+    assert none.returncode == 1 and "no saved run to forget" in none.stderr
+    box.run("go")
+    world = box.dir / "state" / "threads" / "first-run.world.json"
+    journal = json.loads(world.read_text())
+    journal["inflight"] = {"3:x": {"role": "fixer", "pr": "conductor-sandbox#1", "pid": 4242, "born": "1", "at": 1}}
+    world.write_text(json.dumps(journal))
+    held = box.run("restart", typed="restart\n")
+    assert held.returncode == 1 and "never heard back from: fixer (process 4242)" in held.stderr
+    assert run_meta(box).exists()
+    journal["inflight"]["3:x"]["ended"] = {"code": 0, "out": "done", "err": ""}  # it reported: nothing is out
+    world.write_text(json.dumps(journal))
+    assert box.run("restart", typed="restart\n").returncode == 0 and not run_meta(box).exists()
+
+
+def test_a_saved_run_that_cannot_be_read_gets_a_next_step_and_no_traceback(box):
+    """Status died here, after a raw `conductor resume` hint and a Python
+    traceback, with no "Next:" at all."""
+    made(box)
+    run_meta(box).parent.mkdir(parents=True, exist_ok=True)
+    run_meta(box).write_text("")
+    out = box.run()
+    assert out.returncode == 0 and "the saved run cannot be read" in out.stdout
+    assert "scripts/first-run restart" in out.stdout and "scripts/first-run teardown" in out.stdout
+    went = box.run("go")
+    assert went.returncode == 1 and not list((box.dir / "pipeline" / "reviews").iterdir())
+    for shown in (out, went):
+        assert "Traceback" not in shown.stdout + shown.stderr and "conductor resume" not in shown.stdout + shown.stderr
+    assert box.run("restart", typed="restart\n").returncode == 0
+    assert "the conductor has not run yet" in box.run().stdout
+
+
+@pytest.mark.parametrize("state", ["MERGED", "CLOSED"])
+def test_status_does_not_send_the_conductor_to_a_pull_request_that_is_already_done(box, state):
+    made(box)
+    box.edit(lambda forge: forge["prs"]["octo/conductor-sandbox#1"].update(state=state))
+    out = box.run().stdout
+    assert f"already {state.lower()}" in out and "scripts/first-run teardown" in out
+    assert "scripts/first-run go" not in out
+
+
+def test_the_stand_in_reviewer_knows_its_repository_whatever_the_case(box):
+    made(box)
+    env = {"CONDUCTOR_ROUND": "1", "CONDUCTOR_HEAD": "b" * 40, "CONDUCTOR_NUMBER": "1"}
+    assert box.run("_review", CONDUCTOR_REPO="Octo/Conductor-Sandbox", **env).returncode == 0
+    assert box.run("_review", CONDUCTOR_REPO="octo/conductor-sandbox2", **env).returncode == 1
+
+
+def test_a_record_without_its_last_line_end_still_reads(box):
+    made(box)
+    (box.dir / "sandbox").write_text("octo\nconductor-sandbox\n1")
+    out = box.run()
+    assert out.returncode == 0 and "pull request #1 is open" in out.stdout, out.stderr
+
+
+def test_go_does_nothing_on_a_run_whose_checkpoints_cannot_be_read(box):
+    """The saved run names the sandbox, so it passes that check, and what
+    cannot be read is how far the run has got."""
+    made(box)
+    box.run("go")
+    (box.dir / "state" / "checkpoints.sqlite").write_text("garbage\n")
+    out = box.run()
+    assert out.returncode == 0 and "the saved run cannot be read" in out.stdout
+    went = box.run("go")
+    assert went.returncode == 1 and "the saved run cannot be read, so go did nothing" in went.stderr
+    assert "Traceback" not in went.stdout + went.stderr and box.calls("pr", "merge") == []
+    assert box.run("restart", typed="restart\n").returncode == 0
+    assert "the conductor has not run yet" in box.run().stdout
+
+
+def test_restart_leaves_a_run_that_a_conductor_is_driving(box):
+    import fcntl
+    made(box)
+    box.run("go")
+    with open(box.dir / "state" / "threads" / "first-run.lock", "r+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # as the conductor holds it for as long as it drives the run
+        assert "a conductor process is driving it right now" in box.run().stdout
+        held = box.run("restart", typed="restart\n")
+        assert held.returncode == 1 and "driving the run right now" in held.stderr
+    assert run_meta(box).exists()
+    assert box.run("restart", typed="restart\n").returncode == 0 and not run_meta(box).exists()

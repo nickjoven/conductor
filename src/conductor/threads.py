@@ -154,17 +154,21 @@ class Taken(Exception):
 
 
 def claim_meta(sd: Path, thread: str, meta: dict[str, Any]) -> None:
-    """Start a run under this name, or raise `Taken`. The file is created
-    only if it is not there, in one step, so of two runs started at once
-    under one name only one goes ahead."""
+    """Start a run under this name, or raise `Taken`. The file appears
+    whole and only if it is not there, in one step, so of two runs started
+    at once under one name only one goes ahead, and a run that dies here
+    leaves no half-written file under the name."""
     if not THREAD_RE.fullmatch(thread):
         raise ValueError(f"a thread name is letters, digits, dash or underscore, not {thread!r}")
+    path = sd / "threads" / f"{thread}.json"
+    tmp = path.with_name(f".{thread}.{os.getpid()}.claim")
+    tmp.write_text(json.dumps(meta))
     try:
-        fd = os.open(sd / "threads" / f"{thread}.json", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        os.link(tmp, path)  # fails if the name is taken, and never replaces
     except FileExistsError as e:
         raise Taken(thread) from e
-    with os.fdopen(fd, "w") as fh:
-        fh.write(json.dumps(meta))
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def policy_of(meta: dict[str, Any]) -> Policy:
