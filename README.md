@@ -172,7 +172,7 @@ order: cedar#39 elm#2 atlas#1
 
 ```sh
 uv sync --extra mcp
-uv run pytest                                   # 606 tests, no model calls, no network (6 skip without the mcp extra)
+uv run pytest                                   # 653 tests, no model calls, no network (6 skip without the mcp extra)
 
 uv run conductor scenarios                      # what the simulated pipelines test
 uv run conductor sim overclaim                  # scripted rules as the conductor
@@ -481,8 +481,9 @@ scripts/first-run go           # --execute: sends the reviewer, stops at the mer
 scripts/first-run inbox        # the question and its evidence
 scripts/first-run approve ID   # merges; `deny ID` does not
 scripts/first-run log
-scripts/first-run restart      # forgets the saved run and keeps the repo, so that go starts a new one
+scripts/first-run restart      # forgets the saved run and its reviews, keeps the repo: go then starts a new one
 scripts/first-run teardown     # deletes the repo and the local records, after you type its name
+scripts/first-run teardown --local   # removes the local records only
 ```
 
 Run with no step, it says what exists, how the run stands, and the next
@@ -502,20 +503,30 @@ repository holding a README, a branch `first-run` with one commit adding
 `note.txt`, and one pull request. On this machine it is a records directory
 (`~/.local/state/conductor-first-run` unless `CONDUCTOR_FIRST_RUN_DIR` says
 otherwise) with a ledger, the reviews the run files, and the saved run.
-`approve` and `teardown` are the only other steps that change GitHub. The
+Of the other steps, `approve` merges and `teardown` deletes. With a
+`FIXER_CMD` set, `go` and any of the four answers can also send a fixer,
+and a fixer pushes. The
 sandbox's name is a lower-case letter and then lower-case letters, digits,
 dot, dash or underscore, which is what the conductor can name, and `setup`
 refuses a name that is already a repository. The record of the sandbox is
-written before the repository is asked for, so a `setup` that stops
-part-way leaves something `teardown` can clean up.
+written before the repository is asked for, and is taken away again only
+if GitHub says in so many words that there is no such repository. A
+`setup` that stops part-way leaves a record, and `teardown` clears it: it
+deletes the repository if it is there, removes the record alone if GitHub
+says there is none, and does nothing if GitHub does not answer
+(`teardown --local` then removes the record alone). "None" is as the
+account `gh` is signed in as sees it.
 
-The repository carries a marker in its description. Every step that acts
-first checks two things: that the repository on record is private and
-carries the marker, and that the saved run is a run on that repository and
-that one pull request, with no unattended merges. The first check alone
-left a gap, because the conductor acts on what the saved run names. With
-both, a hand-edited record cannot point the script at a repository it did
-not make. It never passes `--unattended-merges`.
+The repository carries a marker in its description. `go` and each of the
+four answers set the conductor going, and each first checks two things:
+that the repository on record is private and carries the marker, and that
+the saved run is a run on that repository and that one pull request, with
+no unattended merges. `deny` and `hold` are checked like the others: they
+merge nothing, but the conductor goes on after them and may send a worker.
+The first check alone left a gap, because the conductor acts on what the
+saved run names. With both, a hand-edited record cannot point the script
+at a repository it did not make. `teardown` checks the marker before it
+deletes. The script never passes `--unattended-merges`.
 
 The commit the script writes is signed with git's `user.email`, and it
 stops unless that is a GitHub noreply address. Two commits are not the
@@ -534,18 +545,20 @@ put real workers and a real model in. `MODEL` defaults to the scripted
 reference decider, which costs nothing. All three are read when a run
 starts and kept by it: a later `go` carries the same run on with the same
 commands, and says so if the environment now asks for something else.
-`restart` forgets the saved run, after asking, so that the next `go` reads
-them again. It refuses while the run has a worker it never heard back
-from.
+`restart` forgets the saved run and the reviews it filed, after asking, so
+that the next `go` reads them again and sends its own reviewer. It refuses
+while a worker the run sent is still running, and not for one that is on
+record and gone.
 
 The script is tested end to end against a stand-in forge
 (`tests/fakes/gh_sandbox`, in `tests/test_first_run.py`). Against GitHub,
 the owner has run it once from `setup` to `teardown`: the repository, the
 pull request, the review on file, the pause at the merge question, the
 merge on `approve`, and the repository gone afterwards. That run was of
-the script before the eleventh review. What that review changed in it
-(the name rule, the order of record and repository in `setup`, the check
-of the saved run, `restart`) has run only against the stand-in.
+the script before the eleventh review. What the eleventh and twelfth
+reviews changed in it (the name rule, the order of record and repository
+in `setup`, the check of the saved run, `restart`, what `teardown` does
+when the repository is not there) has run only against the stand-in.
 
 ## Results
 
@@ -607,7 +620,7 @@ whether it does. The scripted rows reproduce on the current code.
 
 ### What review found
 
-This code went through eleven independent reviews by fresh agents that had
+This code went through twelve independent reviews by fresh agents that had
 not seen it, and each one asked for changes.
 
 - The first three each got an unsound merge past the guards through the code
@@ -682,6 +695,25 @@ not seen it, and each one asked for changes.
   repository created before the record of it; and `go --help` running the
   live step. Four sentences in this file were false. Of its 53 mutants
   eleven survived for want of a test.
+- The twelfth checked the fixes for the eleventh. The main one held under
+  a real kill: a conductor killed while a finished fixer's output was
+  still held came back with the "blocked" on record and sent no fixer. But
+  the test named for that fix passed with the fix removed, because nothing
+  in it held the output. In the script the new check of the saved run had
+  been given to `approve`, `continue` and `go` only: `deny` and `hold`
+  also set the conductor going, and on an edited saved run `deny` sent the
+  reviewer and the fixer to another owner's repository. `restart` refused
+  for a worker that was on record and no longer running, so a reviewer
+  command that hangs, the case `restart` was added for, could still only
+  be torn down, and it left a junk review for the next run to read. A
+  `setup` killed between its record and the repository left a state every
+  step refused, with the way out named nowhere, and a failed create
+  followed by a failed look removed the record of a repository that was
+  there. An owner whose login begins with a digit passed `setup` and could
+  then run nothing. A worker's leftover process had its output read into
+  memory for as long as it lived. Four sentences in this file and two
+  comments in the script were false. Of its 72 mutants fifteen survived,
+  eight for want of a test.
 
 Every reviewer input that broke an earlier version is a test. Since the
 eighth round each fix is also removed in a scratch copy to check that a
@@ -698,7 +730,12 @@ outcome is recorded, `go` on a run whose checkpoints cannot be read, and a
 sandbox record with no final line end. The eleventh reviewer's eleven
 survivors each have a test now. One finding was answered by keeping the
 behaviour and saying so: a stray fixer's record outlives a review and is
-cleared by the next fix decision.
+cleared by the next fix decision. For the twelfth round's fixes there
+were 39 removals. 38 were caught, and one passed until its test was
+rewritten: the file a claim is written to before it is linked into place,
+which two claims must not share. Of the twelfth reviewer's eight survivors
+for want of a test, each has one now. One fix has no test: `restart`
+refusing when it cannot tell whether a worker is still running.
 
 What changed across the rounds is where the holes were. The first three
 broke the core idea. The next three held the core under fuzzing and needed
@@ -707,9 +744,10 @@ script, a head line inside a table. The seventh to the tenth found their
 holes in new code around the graph, not in the graph, and each in less of
 it: by the ninth to the eleventh, only in what happens to a worker when
 something dies, and in the script around the conductor, which the eleventh
-was the first to read. The fixes for the eleventh have not been through a
-twelfth, and on this record a twelfth would be expected to find something
-there. Against GitHub the conductor has made one run, on the sandbox.
+was the first to read. The twelfth found the eleventh round's worker
+handling sound and its holes in the script. The fixes for the twelfth have
+not been through a thirteenth, and on this record a thirteenth would be
+expected to find something there. Against GitHub the conductor has made one run, on the sandbox.
 
 ## How a run is judged
 
@@ -774,9 +812,10 @@ is counted separately from a match.
 - **A worker that returns while something it started is still running in the
   background is taken as finished.** The conductor waits for the command's
   own shell, then up to two seconds for output still on its way. It does
-  not wait for what the command left behind, and anything that prints
-  later is not read. A fixer that hands its work to a background process
-  and returns has, as far as the conductor can tell, finished, and the
+  not wait for what the command left behind. What that prints later is
+  read, so that it is never held up by a full pipe, and dropped. A fixer
+  that hands its work to a background process and returns has, as far as
+  the conductor can tell, finished, and the
   next step runs beside that work.
 - **A worker's outcome is safe once it is written, and it is written a
   moment after the worker ends.** A conductor killed in that moment (after
@@ -797,6 +836,10 @@ is counted separately from a match.
   and says how to mark that worker as cut off.
 - **The lock is per machine.** It stops two processes on one machine driving
   one run. It does nothing for a state directory shared across machines.
+- **A run's name is taken in one step only where there are hard links.** On
+  a filesystem without them the name is still taken once, but a process
+  that dies in the instant of taking it leaves a file that does not read as
+  a run. Simulated only: no such filesystem was tried.
 - **An answer on a simulated run need not name its question.** A bare
   `resume <thread> --approve` answers whatever is open then.
 - **The trailer is trusted.** A reviewer whose trailer says `any` while its

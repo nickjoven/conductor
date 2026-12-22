@@ -22,7 +22,20 @@ from test_live import FAKES, Rig, sha  # noqa: F401
 from test_review10 import journal, never, seed, wait_until
 
 bash = pytest.mark.skipif(not shutil.which("bash"), reason="needs bash for job control")
-both_ways = pytest.mark.parametrize("proc", [True, False], ids=["with /proc", "without /proc"])
+
+
+def _ps_tells() -> bool:
+    try:
+        return subprocess.run(["ps", "-A", "-o", "pid=,pgid=,stat="], capture_output=True).returncode == 0
+    except OSError:
+        return False
+
+
+# Each way of looking at processes is tried only where the host has it.
+both_ways = pytest.mark.parametrize("proc", [
+    pytest.param(True, id="with /proc", marks=pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="no /proc")),
+    pytest.param(False, id="without /proc", marks=pytest.mark.skipif(not _ps_tells(), reason="ps lacks pgid, stat")),
+])
 
 
 @pytest.fixture
@@ -101,20 +114,19 @@ def test_a_command_killed_by_a_signal_has_no_outcome_put_on_record(rig):
 
 
 @pytest.mark.parametrize("stop", [KeyboardInterrupt, SystemExit])
-def test_a_conductor_stopped_while_waiting_for_the_pipes_keeps_the_fixers_blocked(rig, stop):
+def test_a_conductor_stopped_while_waiting_for_the_pipes_keeps_the_fixers_blocked(rig, monkeypatch, stop):
     """The conductor was killed 0.7 s after the fixer ended, while something
     the fixer had started still held its output. The record had no outcome,
-    the fixer was taken as cut off and not blocked, and another was sent."""
+    the fixer was taken as cut off and not blocked, and another was sent.
+
+    Here the fixer leaves a process holding both pipes, and the conductor is
+    stopped as its wait for them begins."""
     r = rig({"atlas#3": {}})
 
-    def stopped_in_the_wait(command, env, timeout, started, ended):
-        def then_stop(code, out, err):
-            ended(code, out, err)
-            raise stop()
-        return run_worker(command, env, timeout, started, then_stop)
-
-    world = r.world(fixer_cmd='sleep 30 >/dev/null 2>&1 & echo "BLOCKED. Needs the owner."; exit 3',
-                    worker=stopped_in_the_wait)
+    def stopped_in_the_wait(self, until):
+        raise stop()
+    monkeypatch.setattr(live._Pipe, "text", stopped_in_the_wait)
+    world = r.world(fixer_cmd='sleep 30 & echo "BLOCKED. Needs the owner."; exit 3', worker=run_worker)
     mark = {"pid": 0}
     try:
         with pytest.raises(stop):

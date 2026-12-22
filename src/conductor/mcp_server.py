@@ -29,7 +29,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from . import lint as linting
 from . import threads
-from .ledger import REPO
+from .ledger import OWNER, REPO
 
 INSTRUCTIONS = (
     "The conductor runs a pull-request pipeline: a model proposes each step, guards written in code decide "
@@ -109,7 +109,7 @@ def build(sd: Path, *, allow_answers: bool = False) -> MCPServer:
         who = owner or threads.gh_login()
         if not who or not names:
             raise ToolError("need an owner (or a signed-in gh) and repos (or a ledger that names repos)")
-        odd = [n for n in [who, *names] if not re.fullmatch(REPO, n)]
+        odd = [n for n in names if not re.fullmatch(REPO, n)] + ([] if re.fullmatch(OWNER, who) else [who])
         if odd:
             raise ToolError(f"not a GitHub owner or repo name: {', '.join(odd)}")
         out = threads.plan(pdir, who, names)

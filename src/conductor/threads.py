@@ -157,7 +157,11 @@ def claim_meta(sd: Path, thread: str, meta: dict[str, Any]) -> None:
     """Start a run under this name, or raise `Taken`. The file appears
     whole and only if it is not there, in one step, so of two runs started
     at once under one name only one goes ahead, and a run that dies here
-    leaves no half-written file under the name."""
+    leaves no half-written file under the name.
+
+    Where the filesystem has no hard links the file is still made only if it
+    is not there, but not in one step: a run that dies in that instant leaves
+    a file that does not read as a run."""
     if not THREAD_RE.fullmatch(thread):
         raise ValueError(f"a thread name is letters, digits, dash or underscore, not {thread!r}")
     path = sd / "threads" / f"{thread}.json"
@@ -167,6 +171,12 @@ def claim_meta(sd: Path, thread: str, meta: dict[str, Any]) -> None:
         os.link(tmp, path)  # fails if the name is taken, and never replaces
     except FileExistsError as e:
         raise Taken(thread) from e
+    except OSError:  # no hard links here
+        try:
+            with open(path, "x") as fh:
+                fh.write(json.dumps(meta))
+        except FileExistsError as e:
+            raise Taken(thread) from e
     finally:
         tmp.unlink(missing_ok=True)
 

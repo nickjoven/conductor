@@ -77,7 +77,7 @@ if argv[:2] == ["repo", "create"]:
 if argv[:2] == ["repo", "view"]:
     repo = repos.get(argv[2])
     if repo is None:
-        done(f"no repository {argv[2]}", 1)
+        done(f"GraphQL: Could not resolve to a Repository with the name '{argv[2]}'. (repository)", 1)  # as gh says it
     if opt("--json") != "description,isPrivate" or opt("--jq") != VIEW_JQ:
         done("this stand-in answers one question about a repository", 2)
     done(f"{str(repo['private']).lower()} {repo['description']}")

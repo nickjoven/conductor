@@ -13,7 +13,7 @@ from typing import Any
 
 from . import evals, lint, threads
 from .graph import board, build_graph
-from .ledger import REPO, parse_ledger
+from .ledger import OWNER, REPO, parse_ledger
 from .llm import make_decider
 from .models import Policy
 from .run import drive, recording, score
@@ -112,6 +112,9 @@ def cmd_sim(a: argparse.Namespace) -> int:
     except threads.Taken:
         print(f"thread {thread} already holds a run; answer it with `conductor resume {thread}` "
               "or pick another --thread", file=sys.stderr)
+        return 2
+    except OSError as e:
+        print(f"the run could not be saved, so it was not started: {e}", file=sys.stderr)
         return 2
     except ValueError as e:
         print(e, file=sys.stderr)
@@ -417,8 +420,8 @@ def _pipeline(a: argparse.Namespace) -> tuple[Path | None, str, list[str], list[
     if not owner or not repos:
         print("need --owner (or a signed-in gh) and --repos (or a ledger that names repos)", file=sys.stderr)
         return None
-    odd = [r for r in [owner, *repos] if not re.fullmatch(REPO, r)]
-    if odd:  # these become part of gh arguments and of review file names
+    odd = [r for r in repos if not re.fullmatch(REPO, r)] + ([] if re.fullmatch(OWNER, owner) else [owner])
+    if odd:  # these become part of gh arguments, and a repo's name part of review file names
         print(f"not a GitHub owner or repo name: {', '.join(odd)}", file=sys.stderr)
         return None
     try:
@@ -484,6 +487,9 @@ def cmd_run(a: argparse.Namespace) -> int:
         threads.claim_meta(sd, thread, meta)
     except threads.Taken:
         print(f"thread {thread} already holds a run; move it on with `conductor resume {thread}`", file=sys.stderr)
+        return 2
+    except OSError as e:
+        print(f"the run could not be saved, so it was not started: {e}", file=sys.stderr)
         return 2
     except ValueError as e:
         print(e, file=sys.stderr)

@@ -11,17 +11,19 @@
 #   scripts/first-run hold ID        answer a "hold or continue?" question: leave the pull request alone
 #   scripts/first-run continue ID    answer it the other way: let the conductor go on
 #   scripts/first-run log            the decisions the run made, and what the guards said
-#   scripts/first-run restart        forget the saved run and keep the repo, so that go starts a new one
+#   scripts/first-run restart        forget the saved run and its reviews, keep the repo: go then starts a new one
 #   scripts/first-run teardown       delete the throwaway repo and the local records
+#   scripts/first-run teardown --local   remove the local records only, and leave GitHub as it is
 #
 # Run with no step it says where things stand and prints the exact next
 # command, question id included.
 #
 # Everything is kept to the one repository `setup` creates. That repository
-# carries a marker in its description, and every step that acts checks that
-# the repository is private and still carries it, and that the saved run is
-# a run on that repository, so a hand-edited record cannot point this script
-# at a repository it did not make.
+# carries a marker in its description. go and each of the four answers set the
+# conductor going, so each first checks that the repository is private and
+# still carries the marker, and that the saved run is a run on that repository
+# alone: a hand-edited record cannot point this script at a repository it did
+# not make. teardown checks the marker before it deletes.
 #
 # Environment, read when a run starts (the first go, or the first after restart):
 #   MODEL          who decides: reference (scripted, free, the default) or claude-cli:opus
@@ -62,7 +64,7 @@ shown() {
 }
 quoted() { printf "'%s'" "${1//\'/\'\\\'\'}"; }   # one word for /bin/sh
 
-usage() { sed -n '2,15p' "$SELF" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,16p' "$SELF" | sed 's/^# \{0,1\}//'; }
 bare() { [ "$#" -eq 1 ] || { say "first-run: $1 takes nothing after it" >&2; usage >&2; exit 2; }; }
 
 # The sandbox on record: sets owner, name, number. Dies if there is none.
@@ -76,6 +78,19 @@ load() {
 }
 
 seen() { "$GH" repo view "$owner/$name" --json description,isPrivate --jq '(.isPrivate | tostring) + " " + .description'; }
+
+# Whether the repository is on GitHub: sets there to yes, to no when GitHub says there is no such repository,
+# and to unknown when it gave no answer. Only a plain "no such repository" counts as no.
+look() {
+    local said
+    if said="$(seen 2>&1)"; then
+        there=yes
+    elif [[ "$said" == *"Could not resolve to a Repository"* ]]; then
+        there=no
+    else
+        there=unknown
+    fi
+}
 
 # The repository on record must be private and carry the marker.
 check_marked() {
@@ -126,20 +141,23 @@ cmd_setup() {
     owner="$("$GH" api user --jq .login)" || die "gh is not signed in"
     [[ "$owner" =~ $OWNER_RE ]] || die "gh did not name the signed-in user"
 
-    ! seen >/dev/null 2>&1 \
-        || die "$owner/$name already exists. Pick another name: scripts/first-run setup NAME"
+    look
+    [ "$there" != yes ] || die "$owner/$name already exists. Pick another name: scripts/first-run setup NAME"
 
     confirm "$name" "This creates the PRIVATE repository $owner/$name on GitHub, with a README, a branch and one pull request."
 
-    # The record goes down before the repository exists, so that there is never a repository with no record of it.
+    # The record goes down before the repository exists, and comes away again only when GitHub says in so many
+    # words that there is no such repository. A record with nothing behind it is what teardown clears.
     mkdir -p "$DIR/pipeline/reviews" "$DIR/state" && printf '%s\n%s\n%s\n' "$owner" "$name" 0 > "$DIR/sandbox" \
         || die "could not write the record in $DIR, so nothing was created"
     if ! "$GH" repo create "$owner/$name" --private --add-readme --description "$MARK" >/dev/null; then
-        if seen >/dev/null 2>&1; then
-            die "GitHub reported a failure creating $owner/$name, and the repository is there. Run: scripts/first-run teardown"
-        fi
-        rm -f -- "$DIR/sandbox"
-        die "GitHub did not create $owner/$name, and nothing was made"
+        look
+        case "$there" in
+            yes) die "GitHub reported a failure creating $owner/$name, and the repository is there. Run: scripts/first-run teardown" ;;
+            no) rm -f -- "$DIR/sandbox"
+                die "GitHub did not create $owner/$name, and nothing was made" ;;
+            *) die "GitHub reported a failure creating $owner/$name and then did not say whether it is there. The record is kept. Run: scripts/first-run" ;;
+        esac
     fi
 
     base="$("$GH" api "repos/$owner/$name" --jq .default_branch)"
@@ -220,8 +238,16 @@ cmd_status() {
     fi
     load
     if [ "$number" = 0 ]; then
-        say "Setup did not finish: $owner/$name was created, with no pull request on record."
-        say "Next:  scripts/first-run teardown   then setup again"
+        look
+        case "$there" in
+            yes) say "Setup did not finish: $owner/$name is on GitHub, with no pull request on record."
+                 say "Next:  scripts/first-run teardown   deletes it and these records, after asking; then setup again" ;;
+            no)  say "Setup did not finish: $owner/$name is on record here, and GitHub has no such repository."
+                 say "Next:  scripts/first-run teardown   removes the record, after asking; then setup again" ;;
+            *)   say "Setup did not finish, and GitHub is not saying whether $owner/$name is there."
+                 say "Next:  scripts/first-run            again in a moment"
+                 say "       scripts/first-run teardown --local   if the repository is not there: removes the record only" ;;
+        esac
         return 0
     fi
     local pr
@@ -304,7 +330,7 @@ cmd_log() { load; shown log "$THREAD" --state-dir "$DIR/state"; }
 cmd_answer() {   # cmd_answer approve|deny|hold|continue ID [note]
     load
     [ -n "${2:-}" ] || { cmd_status; die "name the question: scripts/first-run $1 ID"; }
-    case "$1" in approve | continue) check_marked; check_run ;; esac   # the two answers that let something happen
+    check_marked; check_run   # every answer sets the conductor going again, and it may send a worker
     local note=() code=0
     [ -z "${3:-}" ] || note=(--note "$3")
     shown resume "$THREAD" --state-dir "$DIR/state" --question "$2" "--$1" ${note[@]+"${note[@]}"} || code=$?
@@ -313,29 +339,32 @@ cmd_answer() {   # cmd_answer approve|deny|hold|continue ID [note]
     return "$code"
 }
 
-# Forget the saved run and keep the sandbox. The reviews already filed stay where they are.
+# Forget the saved run and the reviews it filed, and keep the sandbox. A review on file would be read by the
+# next run as the review of this pull request, so a new run starts without one.
 cmd_restart() {
     load
     [ -e "$DIR/state/threads/$THREAD.json" ] || die "there is no saved run to forget. Start one with: scripts/first-run go"
     standing
     [ "$state" != running ] || die "a conductor process is driving the run right now. Stop it first"
-    # A worker the run sent and never heard back from may still be working. Forgetting the run would forget it too.
+    # A worker the run sent may still be working. Forgetting the run would forget it too, and leave it working.
     local out
     out="$(uv run --quiet --project "$ROOT" python - "$DIR/state/threads/$THREAD.world.json" <<'PY'
 import json, sys
+from conductor.live import alive
 try:
-    left = json.load(open(sys.argv[1])).get("inflight") or {}
-except (OSError, ValueError):
-    left = {}
-for mark in left.values():
-    if isinstance(mark, dict) and "ended" not in mark and mark.get("pid"):
+    left = json.load(open(sys.argv[1]))["inflight"]
+    marks = [m for m in left.values() if isinstance(m, dict)]
+except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    marks = []
+for mark in marks:
+    if "ended" not in mark and alive(mark.get("pid"), str(mark.get("born") or "")):
         print(f"{mark.get('role', 'worker')} (process {mark['pid']})")
 PY
-    )" || true
-    [ -z "$out" ] || die "the run has a worker it never heard back from: $out. Run go first, which waits for it or accounts for it, or teardown"
-    confirm restart "This forgets the saved run in $DIR/state. The repository, its pull request and the reviews on file stay."
-    rm -rf -- "$DIR/state"
-    mkdir -p "$DIR/state"
+    )" || die "could not tell whether a worker of this run is still working, so nothing was forgotten"
+    [ -z "$out" ] || die "a worker this run sent is still working: $out. Wait for it to end, or stop it yourself, then run restart again"
+    confirm restart "This forgets the saved run in $DIR/state and the reviews it filed. The repository and its pull request stay."
+    rm -rf -- "$DIR/state" "$DIR/pipeline/reviews"
+    mkdir -p "$DIR/state" "$DIR/pipeline/reviews"
     say "Forgotten."
     say
     cmd_status
@@ -343,13 +372,21 @@ PY
 
 cmd_teardown() {
     load
-    if [ "${1:-}" != --local ]; then
-        check_marked
-        confirm "$name" "This DELETES the repository $owner/$name on GitHub and the local records in $DIR."
-        "$GH" repo delete "$owner/$name" --yes || die "GitHub did not delete $owner/$name. If gh lacks the right, run: gh auth refresh -s delete_repo
-Or delete it on the web and then run: scripts/first-run teardown --local"
-    else
+    if [ "${1:-}" = --local ]; then
         confirm "$name" "This removes the local records in $DIR and leaves $owner/$name on GitHub as it is."
+    else
+        look
+        case "$there" in
+            yes)
+                check_marked
+                confirm "$name" "This DELETES the repository $owner/$name on GitHub and the local records in $DIR."
+                "$GH" repo delete "$owner/$name" --yes || die "GitHub did not delete $owner/$name. If gh lacks the right, run: gh auth refresh -s delete_repo
+Or delete it on the web and then run: scripts/first-run teardown" ;;
+            no)
+                confirm "$name" "GitHub shows the account gh is signed in as no repository $owner/$name, so there is nothing to delete there. This removes the local records in $DIR." ;;
+            *)
+                die "GitHub would not show $owner/$name, so nothing was done. To remove the local records alone: scripts/first-run teardown --local" ;;
+        esac
     fi
     rm -rf -- "$DIR/pipeline" "$DIR/state" "$DIR/sandbox"
     rmdir -- "$DIR" 2>/dev/null || true

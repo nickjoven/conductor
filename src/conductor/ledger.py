@@ -71,6 +71,8 @@ HEAD_RE = re.compile(r"^[^A-Za-z\n]{0,12}(?:<(?:b|strong|code)>)?(?:head(?:\s+sh
                      r"(?<![0-9a-z])([0-9a-f]{7,40})(?![0-9a-z])", re.I | re.M)
 ITEM_RE = re.compile(r"^ {0,3}(?:[0-9]{1,9}[.)]|[-*+])[ \t]+(\S.*)$")
 REPO = r"[A-Za-z][A-Za-z0-9_.-]{0,99}"  # ASCII only: a look-alike letter is not the same repo
+# An owner is only ever a word handed to `gh`, so it may begin with a digit, as a GitHub login may. Never a dash.
+OWNER = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}"
 PR_REF_RE = re.compile(r"(?<![\w.-])([A-Za-z][\w.-]{0,99})\s*#([0-9]{1,7})(?![0-9])")
 MAX_LINE = 2000  # longer lines are cut before any pattern runs over them
 

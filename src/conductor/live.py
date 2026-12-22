@@ -128,7 +128,7 @@ class _Pipe(threading.Thread):
 
     def __init__(self, fh: Any):
         super().__init__(daemon=True)
-        self.fh, self.chunks, self.lock = fh, [], threading.Lock()
+        self.fh, self.chunks, self.lock, self.keeping = fh, [], threading.Lock(), True
         self.start()
 
     def _waiting(self) -> "select.poll":
@@ -147,7 +147,8 @@ class _Pipe(threading.Thread):
                     chunk = os.read(self.fh.fileno(), 65536)
                     if not chunk:
                         return
-                    self.chunks.append(chunk)
+                    if self.keeping:
+                        self.chunks.append(chunk)
         except (OSError, ValueError):
             pass
 
@@ -168,15 +169,22 @@ class _Pipe(threading.Thread):
         return self._text()
 
     def text(self, until: float) -> str:
-        """Everything, waiting for the pipe to close but not past `until`."""
+        """Everything, waiting for the pipe to close but not past `until`.
+        What comes after that is still read, so that whoever writes it is not
+        held up by a full pipe, and is dropped."""
         self.join(max(0.0, until - time.monotonic()))
         if not self.is_alive():
             self.fh.close()
-        return self._text()
+        with self.lock:
+            self.keeping = False
+            return self._joined()
 
     def _text(self) -> str:
         with self.lock:
-            text = b"".join(self.chunks).decode("utf-8", errors="replace")
+            return self._joined()
+
+    def _joined(self) -> str:
+        text = b"".join(self.chunks).decode("utf-8", errors="replace")
         return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
