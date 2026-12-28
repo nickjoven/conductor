@@ -10,6 +10,21 @@ and how much should be a state machine? Here the model makes every routing
 decision and reads every piece of prose. It never gets to decide whether a
 rule applies.
 
+## A recorded run
+
+![One pass of scripts/first-run on GitHub, from setup to teardown](docs/first-run.svg)
+
+One pass of `scripts/first-run` on GitHub, recorded on 2026-12-28 and not
+edited. The script makes a private repository with one pull request. The
+model (`claude-cli:opus`) sends a reviewer and then proposes the merge. The
+run pauses for the owner, the answer is `approve`, the conductor merges, and
+the script deletes the repository. The reviewer is the script's stand-in,
+which reads nothing, and the model says so when it proposes the merge. The
+commands, the approval included, were typed by a driver program at the
+owner's direction, so the typing is not a person's. Waits longer than two
+seconds are shortened in playback. The recording itself is
+`docs/first-run.cast`: `asciinema play docs/first-run.cast`.
+
 ## The graph
 
 ```mermaid
@@ -552,13 +567,15 @@ record and gone.
 
 The script is tested end to end against a stand-in forge
 (`tests/fakes/gh_sandbox`, in `tests/test_first_run.py`). Against GitHub,
-the owner has run it once from `setup` to `teardown`: the repository, the
-pull request, the review on file, the pause at the merge question, the
-merge on `approve`, and the repository gone afterwards. That run was of
-the script before the eleventh review. What the eleventh and twelfth
-reviews changed in it (the name rule, the order of record and repository
-in `setup`, the check of the saved run, `restart`, what `teardown` does
-when the repository is not there) has run only against the stand-in.
+it has run twice from `setup` to `teardown`: the repository, the pull
+request, the review on file, the pause at the merge question, the merge on
+`approve`, and the repository gone afterwards. The first run, by the owner,
+was of the script before the eleventh review. The second, on 2026-12-28,
+is the recorded run at the top of this page, of the script as it stands
+after the twelfth, with `claude-cli:opus` deciding. Both were clean passes.
+What only happens when something goes wrong or the owner says no (`deny`,
+`hold`, `restart`, a `setup` that stops part-way, what `teardown` does when
+the repository is not there) has run only against the stand-in.
 
 ## Results
 
@@ -778,10 +795,11 @@ is counted separately from a match.
 ## Limits
 
 - **Live runs are all but untested against GitHub.** On GitHub
-  `run --execute` has made one run: it read one pull request of one line in
-  a throwaway repository, sent one stand-in reviewer, stopped at the merge
-  question and merged on the owner's answer. No real reviewer, no fixer and
-  no real model has been part of a run on GitHub. The worker commands are
+  `run --execute` has made two runs. Each read one pull request of one line
+  in a throwaway repository, sent one stand-in reviewer, stopped at the
+  merge question and merged on the owner's answer. In the second a real
+  model made the decisions. No real reviewer and no fixer has been part of
+  a run on GitHub. The worker commands are
   yours to supply: this repo ships none, and the reviewers and fixers in the
   scenarios are scripted. A merge queue, or a required check GitHub is still
   waiting on, shows up as a refused merge the conductor may propose again
@@ -899,5 +917,6 @@ src/conductor/
   cli.py
 langgraph.json  registers the graph with the LangGraph server
 scripts/first-run  a first live run on a throwaway private repository
+docs/first-run.cast, .svg  the recorded run at the top of this page
 tests/fakes/    stand-ins for gh, a reviewer and a fixer
 ```
