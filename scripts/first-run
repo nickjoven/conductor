@@ -339,30 +339,38 @@ cmd_answer() {   # cmd_answer approve|deny|hold|continue ID [note]
     return "$code"
 }
 
+# Nothing of the saved run may still be at work: no conductor driving it, and no worker it sent. Forgetting the
+# run would forget the worker too, and leave it working. A journal that is there and does not read is no answer.
+check_idle() {
+    local out world="$DIR/state/threads/$THREAD.world.json"
+    standing
+    [ "$state" != running ] || die "a conductor process is driving the run right now. Stop it first"
+    out="$(uv run --quiet --project "$ROOT" python - "$world" <<'PY'
+import json, sys
+from conductor.live import alive
+try:
+    with open(sys.argv[1]) as fh:
+        left = json.load(fh).get("inflight", {})
+    out = [m for m in left.values() if "ended" not in m and alive(m.get("pid"), str(m.get("born") or ""))]
+except FileNotFoundError:  # the run never got as far as a journal, so it sent no worker
+    out = []
+except (OSError, ValueError, TypeError, AttributeError):
+    sys.exit(1)
+for mark in out:
+    print(f"{mark.get('role', 'worker')} (process {mark['pid']})")
+PY
+    )" || die "could not tell whether a worker of this run is still working, because $world does not read, so nothing was forgotten. Once you are sure none is, remove that file and run restart again"
+    [ -z "$out" ] || die "a worker this run sent is still working: $out. Wait for it to end, or stop it yourself, then run restart again"
+}
+
 # Forget the saved run and the reviews it filed, and keep the sandbox. A review on file would be read by the
 # next run as the review of this pull request, so a new run starts without one.
 cmd_restart() {
     load
     [ -e "$DIR/state/threads/$THREAD.json" ] || die "there is no saved run to forget. Start one with: scripts/first-run go"
-    standing
-    [ "$state" != running ] || die "a conductor process is driving the run right now. Stop it first"
-    # A worker the run sent may still be working. Forgetting the run would forget it too, and leave it working.
-    local out
-    out="$(uv run --quiet --project "$ROOT" python - "$DIR/state/threads/$THREAD.world.json" <<'PY'
-import json, sys
-from conductor.live import alive
-try:
-    left = json.load(open(sys.argv[1]))["inflight"]
-    marks = [m for m in left.values() if isinstance(m, dict)]
-except (OSError, ValueError, KeyError, TypeError, AttributeError):
-    marks = []
-for mark in marks:
-    if "ended" not in mark and alive(mark.get("pid"), str(mark.get("born") or "")):
-        print(f"{mark.get('role', 'worker')} (process {mark['pid']})")
-PY
-    )" || die "could not tell whether a worker of this run is still working, so nothing was forgotten"
-    [ -z "$out" ] || die "a worker this run sent is still working: $out. Wait for it to end, or stop it yourself, then run restart again"
+    check_idle
     confirm restart "This forgets the saved run in $DIR/state and the reviews it filed. The repository and its pull request stay."
+    check_idle   # again: a go in another terminal may have started while this one waited for the word
     rm -rf -- "$DIR/state" "$DIR/pipeline/reviews"
     mkdir -p "$DIR/state" "$DIR/pipeline/reviews"
     say "Forgotten."

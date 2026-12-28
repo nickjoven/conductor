@@ -784,3 +784,60 @@ def test_help_names_every_step_and_nothing_else_of_the_file(box):
                                        "restart", "teardown", "teardown --local"]
     assert lines[-1].startswith("  scripts/first-run teardown --local") and "set -euo" not in out
     assert box.run("--help").stdout == out and box.forge().get("calls", []) == []
+
+
+# --- what a thirteenth review found --------------------------------------------------
+
+@pytest.mark.parametrize("journal", ["", '{"inflight": {"3:x": {"role": "fix', "[]", '{"inflight": []}',
+                                     '{"inflight": {"3:x": 7}}'])
+def test_restart_does_not_take_a_journal_it_cannot_read_for_no_workers(box, journal):
+    """With a worker still out and its journal cut short or empty, `restart`
+    forgot the run and left the worker working."""
+    made(box)
+    box.run("go")
+    world = box.dir / "state" / "threads" / "first-run.world.json"
+    world.write_text(journal)
+    held = box.run("restart", typed="restart\n")
+    assert held.returncode == 1 and "could not tell whether a worker" in held.stderr, held.stderr
+    assert str(world) in held.stderr and "Traceback" not in held.stderr
+    assert run_meta(box).exists() and list((box.dir / "pipeline" / "reviews").iterdir())
+    world.unlink()  # the way out that the message names
+    assert box.run("restart", typed="restart\n").returncode == 0 and not run_meta(box).exists()
+
+
+@pytest.mark.parametrize("what", ["conductor", "worker"])
+def test_restart_looks_again_after_it_has_been_confirmed(box, what):
+    """A `go` in a second terminal while `restart` waited for its word: the
+    run was forgotten under a live conductor and its worker."""
+    import fcntl
+    made(box)
+    box.run("go")
+    threads = box.dir / "state" / "threads"
+    worker = subprocess.Popen(["sleep", "300"], start_new_session=True)
+    asking = subprocess.Popen([str(SCRIPT), "restart"], env=box.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE)
+    lock = open(threads / "first-run.lock", "r+")
+    try:
+        said = b""
+        while b"to go on: " not in said:
+            more = os.read(asking.stdout.fileno(), 4096)
+            assert more, asking.stderr.read()
+            said += more
+        if what == "conductor":
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        else:
+            journal = json.loads((threads / "first-run.world.json").read_text())
+            journal["inflight"] = {"3:x": {"role": "reviewer", "pr": "conductor-sandbox#1", "pid": worker.pid,
+                                           "born": born(worker.pid), "at": 1}}
+            (threads / "first-run.world.json").write_text(json.dumps(journal))
+        _, err = asking.communicate(b"restart\n", timeout=60)
+        assert asking.returncode == 1
+        assert (b"driving the run right now" if what == "conductor" else b"still working: reviewer") in err
+        assert run_meta(box).exists() and list((box.dir / "pipeline" / "reviews").iterdir())
+    finally:
+        lock.close()
+        if asking.poll() is None:
+            asking.kill()
+            asking.wait()
+        worker.kill()
+        worker.wait()

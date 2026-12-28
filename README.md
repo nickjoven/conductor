@@ -187,7 +187,7 @@ order: cedar#39 elm#2 atlas#1
 
 ```sh
 uv sync --extra mcp
-uv run pytest                                   # 653 tests, no model calls, no network (6 skip without the mcp extra)
+uv run pytest                                   # 660 tests, no model calls, no network (7 skip without the mcp extra)
 
 uv run conductor scenarios                      # what the simulated pipelines test
 uv run conductor sim overclaim                  # scripted rules as the conductor
@@ -477,10 +477,10 @@ resume`.
 
 **This mode's tests run against a stand-in for `gh`**
 (`tests/fakes/gh`, which plays the forge from a JSON file and records every
-call). Against GitHub it has run once, on the sandbox described next. The
-owner took that run through the merge and the teardown: one pull request
-of one line, merged on the owner's answer. The script as it stood then is
-not the script as it stands now (see the end of the next section).
+call). Against GitHub it has run twice, on the sandbox described next. Each run
+went through the merge and the teardown: one pull request of one line,
+merged on the owner's answer. The script has changed since both (see the
+end of the next section).
 
 ### A first run, on a throwaway repository
 
@@ -562,8 +562,10 @@ starts and kept by it: a later `go` carries the same run on with the same
 commands, and says so if the environment now asks for something else.
 `restart` forgets the saved run and the reviews it filed, after asking, so
 that the next `go` reads them again and sends its own reviewer. It refuses
-while a worker the run sent is still running, and not for one that is on
-record and gone.
+while a worker the run sent is still running, or when the record of its
+workers does not read, and not for a worker that is on record and gone. It
+looks before it asks and again once you have answered. A `go` started in
+another terminal in the instant after that second look is not seen.
 
 The script is tested end to end against a stand-in forge
 (`tests/fakes/gh_sandbox`, in `tests/test_first_run.py`). Against GitHub,
@@ -571,7 +573,7 @@ it has run twice from `setup` to `teardown`: the repository, the pull
 request, the review on file, the pause at the merge question, the merge on
 `approve`, and the repository gone afterwards. The first run, by the owner,
 was of the script before the eleventh review. The second, on 2026-12-28,
-is the recorded run at the top of this page, of the script as it stands
+is the recorded run at the top of this page, of the script as it stood
 after the twelfth, with `claude-cli:opus` deciding. Both were clean passes.
 What only happens when something goes wrong or the owner says no (`deny`,
 `hold`, `restart`, a `setup` that stops part-way, what `teardown` does when
@@ -637,7 +639,7 @@ whether it does. The scripted rows reproduce on the current code.
 
 ### What review found
 
-This code went through twelve independent reviews by fresh agents that had
+This code went through thirteen independent reviews by fresh agents that had
 not seen it, and each one asked for changes.
 
 - The first three each got an unsound merge past the guards through the code
@@ -731,6 +733,13 @@ not seen it, and each one asked for changes.
   memory for as long as it lived. Four sentences in this file and two
   comments in the script were false. Of its 72 mutants fifteen survived,
   eight for want of a test.
+- The thirteenth checked the fixes for the twelfth and found no way to an
+  unapproved merge or to a repository the script did not make. `restart`
+  took a worker journal it could not read for no workers, and forgot the
+  run with its worker still working. It also looked for a conductor and a
+  worker only before asking for confirmation, so a `go` in a second
+  terminal could start one unseen. This file gave two different counts of
+  the runs on GitHub, and a wrong count of skipped tests.
 
 Every reviewer input that broke an earlier version is a test. Since the
 eighth round each fix is also removed in a scratch copy to check that a
@@ -751,8 +760,9 @@ cleared by the next fix decision. For the twelfth round's fixes there
 were 39 removals. 38 were caught, and one passed until its test was
 rewritten: the file a claim is written to before it is linked into place,
 which two claims must not share. Of the twelfth reviewer's eight survivors
-for want of a test, each has one now. One fix has no test: `restart`
-refusing when it cannot tell whether a worker is still running.
+for want of a test, each has one now. The one fix that had no test,
+`restart` refusing when it cannot tell whether a worker is still running,
+was the one the thirteenth found not to work, and it has tests now.
 
 What changed across the rounds is where the holes were. The first three
 broke the core idea. The next three held the core under fuzzing and needed
@@ -762,9 +772,13 @@ holes in new code around the graph, not in the graph, and each in less of
 it: by the ninth to the eleventh, only in what happens to a worker when
 something dies, and in the script around the conductor, which the eleventh
 was the first to read. The twelfth found the eleventh round's worker
-handling sound and its holes in the script. The fixes for the twelfth have
-not been through a thirteenth, and on this record a thirteenth would be
-expected to find something there. Against GitHub the conductor has made one run, on the sandbox.
+handling sound and its holes in the script. The thirteenth found the same of the
+twelfth's: the script again, and less of it. The fixes for the thirteenth
+have not been through a fourteenth. Three things it raised are left as they
+are: `teardown` does not look for a running conductor or worker, `setup` and
+`restart` take the records directory to be the script's own, and a claim on
+a filesystem without hard links can leave its file behind if the write
+fails. Against GitHub the conductor has made two runs, both on the sandbox.
 
 ## How a run is judged
 
