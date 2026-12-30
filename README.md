@@ -774,7 +774,8 @@ something dies, and in the script around the conductor, which the eleventh
 was the first to read. The twelfth found the eleventh round's worker
 handling sound and its holes in the script. The thirteenth found the same of the
 twelfth's: the script again, and less of it. The fixes for the thirteenth
-have not been through a fourteenth. Three things it raised are left as they
+went back to the same reviewer for a fourteenth, over that change alone,
+and it is the first that asked for no changes. Three things it raised are left as they
 are: `teardown` does not look for a running conductor or worker, `setup` and
 `restart` take the records directory to be the script's own, and a claim on
 a filesystem without hard links can leave its file behind if the write
